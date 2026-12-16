@@ -68,6 +68,19 @@ class VelocityGraph:
             self.kv = kv
         else:
             self.kv = [tuple(v.clone() for v in layer) for layer in kv]
+        # Positions, RoPE factors and the attention bias are constant across
+        # steps, but can change even on a shape hit. Keep their storage live
+        # and recompute once after updating this request's masks and offsets.
+        self.geometry_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(stream):
+            self.geometry_graph.capture_begin(capture_error_mode="thread_local")
+            try:
+                self.geometry = model.blocks[0].attention.geometry(
+                    self.cond, self.mask, attention_dtype=x.dtype
+                )
+            finally:
+                self.geometry_graph.capture_end()
+        self.geometry_graph.replay()
         self.graph = torch.cuda.CUDAGraph()
         # Capture only. Replay happens on the caller's stream, after all copies.
         with torch.cuda.stream(stream):
@@ -78,18 +91,20 @@ class VelocityGraph:
                 self.graph.capture_end()
 
     def forward(self, model):
-        return model.velocity(self.x, self.t, self.cond, self.mask, context_kv=self.kv)
+        return model.velocity(self.x, self.t, self.cond, self.mask, context_kv=self.kv,
+                              geometry=self.geometry)
 
     def refresh(self, cond, mask, kv=None):
         self.mask.copy_(mask)
         if self.projection is not None:
             self.projection.refresh(cond)
-            return
-        for f in fields(cond):
-            getattr(self.cond, f.name).copy_(getattr(cond, f.name))
-        for target, source in zip(self.kv, kv, strict=True):
-            for dst, src in zip(target, source, strict=True):
-                dst.copy_(src)
+        else:
+            for f in fields(cond):
+                getattr(self.cond, f.name).copy_(getattr(cond, f.name))
+            for target, source in zip(self.kv, kv, strict=True):
+                for dst, src in zip(target, source, strict=True):
+                    dst.copy_(src)
+        self.geometry_graph.replay()
 
     def __call__(self, x, tau):
         self.x.copy_(x)
@@ -143,13 +158,16 @@ class StepGraph(VelocityGraph):
     def forward(self, model):
         pair = self.t.index_select(0, self.index).view(2)
         count = 1 + len(self.scales)
-        t = pair[:1].to(self.x.dtype).expand(count).contiguous()
+        # The table already contains the embedding for the current index.
+        t = pair[:1].expand(count)
         latent = self.x.repeat(count, 1, 1) if count > 1 else self.x
         mods = None
         if self.table is not None:
             mods = self.table.index_select(0, self.index).view(len(model.blocks), 2, 3, count, 1, -1)
+        else:
+            t = pair[:1].to(self.x.dtype).expand(count).contiguous()
         velocities = model.velocity(latent, t, self.cond, self.mask, context_kv=self.kv,
-                                    modulations=mods)
+                                    modulations=mods, geometry=self.geometry)
         full = v = velocities[:1]
         for j, scale in enumerate(self.scales, 1):
             v = v + scale * (full - velocities[j:j+1])

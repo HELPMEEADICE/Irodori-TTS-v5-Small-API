@@ -326,6 +326,9 @@ class RequestPlan:
     # One row per candidate, as model.encode_conditions reads it.
     condition_batch: dict[str, torch.Tensor] | None = None
     encoded_conditions: Conditions | None = None
+    # CPU inputs used to identify reusable single-row encoder outputs.
+    text_token_key: tuple[int, ...] | None = None
+    reference_source: torch.Tensor | None = None
     # (frames, latent_dim) on the CPU: the most recent audio before the target; no frames
     # without a continuation.
     history_latent: torch.Tensor | None = None

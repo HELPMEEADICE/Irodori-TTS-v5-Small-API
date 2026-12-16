@@ -37,7 +37,9 @@ class MiniModel(TextToLatentRFDiT):
 def verify():
     torch.set_num_threads(1)
     model = MiniModel().eval()
-    runtime = SimpleNamespace(model=model, is_meanflow=False)
+    runtime = SimpleNamespace(model=model, is_meanflow=False, model_device=torch.device("cpu"),
+                              _lora_adapter_names={}, _reference_wavs=SimpleNamespace(max_entries=1),
+                              _last_text=None, _last_speaker=None)
     batch = dict(text_ids=torch.ones(1, 5), text_mask=torch.ones(1, 5, dtype=torch.bool),
                  prefix_latent=torch.zeros(1, 1, 4), prefix_mask=torch.zeros(1, 1, dtype=torch.bool),
                  target_start=torch.zeros(1, dtype=torch.long), ref_latent=torch.randn(1, 4, 4),
@@ -46,7 +48,9 @@ def verify():
         batch.update(ref_mask=torch.full((1, 4), speaker), voice_mask=torch.full((1, 3), voice),
                      style_mask=torch.full((1, 4), style))
         req = SimpleNamespace(voice_caption="voice" if voice else " ", style_caption="style" if style else None)
-        plan = SimpleNamespace(num_candidates=1, req=req, uses_speaker=speaker)
+        plan = SimpleNamespace(num_candidates=1, req=req, uses_speaker=speaker,
+                               reference_source=batch["ref_latent"] if speaker else None,
+                               text_token_key=(1,) * 5)
         expected = model.encode_conditions(batch, include_prefix=True)
         for warm in (False, True):
             model.calls = 0
@@ -55,7 +59,34 @@ def verify():
             assert model.calls == (voice + style if warm else 2)
             for field in fields(actual):
                 assert torch.equal(getattr(expected, field.name), getattr(actual, field.name)), field.name
-    print("PASS: 16 condition combinations")
+    # The last iteration used both text and speaker. Each has an independent key.
+    first = actual
+    def encode():
+        actual = InferenceRuntime._encode_for_sampling(runtime, plan, batch)
+        expected = model.encode_conditions(batch, include_prefix=False).drop_rows(batch)
+        for field in fields(actual):
+            assert torch.equal(getattr(expected, field.name), getattr(actual, field.name)), field.name
+        return actual
+
+    same = encode()
+    assert same.text is first.text and same.speaker is first.speaker
+    batch["text_ids"] = torch.full((1, 5), 2)
+    plan.text_token_key = (2,) * 5
+    changed = encode()
+    assert changed.text is not first.text and changed.speaker is first.speaker
+    plan.reference_source = batch["ref_latent"] = torch.randn(1, 4, 4)
+    replaced = encode()
+    assert replaced.speaker is not first.speaker and replaced.text is changed.text
+    batch["speaker_drop"] = torch.tensor([True])
+    assert not encode().speaker_mask.any()
+    del batch["speaker_drop"]
+    assert encode().speaker_mask.all()
+    runtime._lora_adapter_names["test"] = "adapter"
+    assert encode().speaker is not replaced.speaker
+    runtime._lora_adapter_names.clear()
+    runtime._reference_wavs.max_entries = 0
+    assert encode().text is not replaced.text
+    print("PASS: 16 condition combinations and independent encoder cache invalidation")
 
 
 if __name__ == "__main__":

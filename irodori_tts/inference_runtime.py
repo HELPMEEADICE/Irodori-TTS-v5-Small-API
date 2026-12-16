@@ -22,6 +22,8 @@ import hashlib
 import math
 import secrets
 import threading
+import time
+import weakref
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -195,6 +197,8 @@ class InferenceRuntime:
         self._lora_adapter_names: dict[str, str] = {}
         self._reference_wavs = ReferenceWavCache()
         self._encoders_warmed = False
+        self._last_text = None
+        self._last_speaker = None
 
     # ------------------------------------------------------------------------ loading
 
@@ -235,6 +239,7 @@ class InferenceRuntime:
     def unload(self) -> None:
         """Drop the model, tokenizer and codec and release their device memory. The runtime
         cannot be used afterwards."""
+        self._last_text = self._last_speaker = None
         del self.model
         del self.tokenizer
         del self.caption_tokenizer
@@ -527,15 +532,38 @@ class InferenceRuntime:
         ``include_untagged_text`` also encodes the transcript without its annotation tags,
         for the tag-drop branch of the batch's guidance.
         """
-        new_text_ids, new_text_mask = self._tokenize_new_text(plan, log_fn=log_fn)
+        if plan.req.original_text:
+            new_text_ids, new_text_mask = self._tokenize_new_text(plan, log_fn=log_fn)
+        req = plan.req
+        rows = plan.num_candidates
+        start = time.perf_counter()
+        batch = encode_text_conditions(
+            self.tokenizer,
+            [conditioning_text(req, plan.normalized_text)] * rows,
+            [req.voice_caption or ""] * rows,
+            [req.style_caption or ""] * rows,
+            max_text_len=plan.max_text_len,
+            max_voice_len=plan.max_voice_len,
+            max_style_len=plan.max_style_len,
+            caption_tokenizer=self.caption_tokenizer,
+            include_untagged_text=include_untagged_text and not self.is_meanflow,
+        )
+        if not req.original_text:
+            _record_stage([plan], "tokenize_text", time.perf_counter() - start, log_fn)
+        if rows == 1 and self._reference_wavs.max_entries > 0:
+            # A single transcript has no padding, so its mask is always all true.
+            plan.text_token_key = tuple(batch["text_ids"][0].tolist())
         speaker = self._load_speaker(plan, log_fn=log_fn)
         plan.history_latent, elapsed_frames = self._load_history(plan)
         plan.condition_batch = self._build_condition_batch(
             plan,
             speaker,
             elapsed_frames=elapsed_frames,
-            include_untagged_text=include_untagged_text,
+            batch=batch,
         )
+        if not plan.req.original_text:
+            new_text_ids = plan.condition_batch["text_ids"]
+            new_text_mask = plan.condition_batch["text_mask"]
         plan.target_frames, plan.target_samples = self._resolve_target_length(
             plan, new_text_ids, new_text_mask, log_fn=log_fn
         )
@@ -569,7 +597,7 @@ class InferenceRuntime:
         ref_latent, ref_mask = None, None
         if speaker_state is None:
             ref_latent, ref_mask = self._load_reference_latent(
-                req=plan.req,
+                plan=plan,
                 batch_size=plan.num_candidates,
                 messages=plan.messages,
                 uses_speaker=plan.uses_speaker,
@@ -612,11 +640,12 @@ class InferenceRuntime:
         return state, mask
 
     def _load_reference_latent(
-        self, *, req: SamplingRequest, batch_size: int, messages: list[str], uses_speaker: bool
+        self, *, plan: RequestPlan, batch_size: int, messages: list[str], uses_speaker: bool
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The request's reference audio as ``(latent (batch_size, frames, latent_dim),
         mask (batch_size, frames))`` on the model device, cut to the reference cap. Without
         a speaker it is one masked placeholder patch."""
+        req = plan.req
         wav_paths, latent_paths = reference_paths(req)
         if not uses_speaker:
             frames = max(1, int(self.model_cfg.speaker_patch_size))
@@ -651,6 +680,8 @@ class InferenceRuntime:
                 max_ref_seconds=max_ref_seconds,
                 max_frames=max_frames,
             )
+            if batch_size == 1 and self._reference_wavs.max_entries > 0:
+                plan.reference_source = ref_latent
         messages.extend(notes)
         if max_frames is not None and ref_latent.shape[1] > max_frames:
             messages.append(
@@ -691,25 +722,13 @@ class InferenceRuntime:
         speaker: dict[str, torch.Tensor | None],
         *,
         elapsed_frames: int,
-        include_untagged_text: bool,
+        batch: dict[str, torch.Tensor],
     ) -> dict[str, torch.Tensor]:
         """The condition batch of the request as ``model.encode_conditions`` reads it, one
         row per candidate, on the model device: the tokenized text and captions, the
         speaker condition, the continuation history and the frame at which the target
         starts."""
-        req = plan.req
         rows = plan.num_candidates
-        batch = encode_text_conditions(
-            self.tokenizer,
-            [conditioning_text(req, plan.normalized_text)] * rows,
-            [req.voice_caption or ""] * rows,
-            [req.style_caption or ""] * rows,
-            max_text_len=plan.max_text_len,
-            max_voice_len=plan.max_voice_len,
-            max_style_len=plan.max_style_len,
-            caption_tokenizer=self.caption_tokenizer,
-            include_untagged_text=include_untagged_text and not self.is_meanflow,
-        )
         if speaker["speaker_state"] is not None:
             # The embedding replaces the encoded reference, which stays a masked placeholder.
             batch.update(
@@ -776,12 +795,37 @@ class InferenceRuntime:
         # The first synthesis also initializes the cuDNN plans for later
         # reference and continuation requests on this worker.
         skip = self._encoders_warmed and plan.num_candidates == 1 and not self.is_meanflow
-        return self.model.encode_conditions(
+        # Keep one independent entry per encoder. ReferenceWavCache replaces the
+        # CPU tensor on any file/option change; never identify a tensor by id alone.
+        cache = (
+            plan.num_candidates == 1 and not self.is_meanflow and not self.model.training
+            and plan.text_token_key is not None
+            and getattr(self.model, "speaker_inversion", None) is None
+            and "text_drop" not in batch and "speaker_drop" not in batch
+            and not self._lora_adapter_names and self._reference_wavs.max_entries > 0
+            and not torch.is_autocast_enabled(self.model_device.type)
+        )
+        text = None
+        source = plan.reference_source
+        if cache:
+            if self._last_text is not None and self._last_text[0] == plan.text_token_key:
+                text = self._last_text[1]
+            if source is not None and self._last_speaker is not None:
+                ref, state, mask = self._last_speaker
+                if ref() is source:
+                    batch = dict(batch, speaker_state_override=state, speaker_mask_override=mask)
+        conditions = self.model.encode_conditions(
             batch, include_prefix=False,
+            encoded_text=text,
             empty_voice=skip and not (plan.req.voice_caption or "").strip(),
             empty_style=skip and not (plan.req.style_caption or "").strip(),
             empty_speaker=skip and not plan.uses_speaker,
         ).drop_rows(batch)
+        if cache:
+            self._last_text = (plan.text_token_key, conditions.text)
+            if source is not None:
+                self._last_speaker = (weakref.ref(source), conditions.speaker, conditions.speaker_mask)
+        return conditions
 
     def _predicted_target_length(
         self,

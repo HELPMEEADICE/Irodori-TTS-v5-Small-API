@@ -42,7 +42,8 @@ def check_projections():
     """Host tensors and fake captures verify ownership and refresh across length changes."""
     cache = vg.GraphCache("cuda", 4)
     cache.warmed = True
-    model = SimpleNamespace(velocity_graphs=cache, project_context=lambda c: [(c.text,)])
+    model = SimpleNamespace(velocity_graphs=cache, project_context=lambda c: [(c.text,)],
+                            blocks=[MagicMock()])
     def run(frames, tokens, value):
         x = torch.zeros(1, frames, 1)
         mask = torch.ones(1, frames, dtype=torch.bool)
@@ -61,7 +62,9 @@ def check_projections():
         assert a.projection is c.projection and b.projection is d.projection
         assert c.cond.text.eq(11).all() and d.cond.text.eq(12).all()
         assert c.projection.graph.replay.call_count == 2
+        assert c.geometry_graph.replay.call_count == 1
         run(500, 8, 21)
+        assert c.geometry_graph.replay.call_count == d.geometry_graph.replay.call_count == 2
         assert cache.hits == 2 and c.cond.text.eq(21).all() and d.cond.text.eq(22).all()
         e, f = run(500, 9, 31)
         assert e.projection is not c.projection and f.projection is not d.projection

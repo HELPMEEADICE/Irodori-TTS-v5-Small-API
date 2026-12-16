@@ -577,6 +577,7 @@ class TextToLatentRFDiT(nn.Module):
     def encode_conditions(
         self, batch: Mapping[str, torch.Tensor], *, include_prefix: bool = True,
         empty_voice: bool = False, empty_style: bool = False, empty_speaker: bool = False,
+        encoded_text: torch.Tensor | None = None,
     ) -> Conditions:
         """Encode a collated batch.
 
@@ -589,7 +590,9 @@ class TextToLatentRFDiT(nn.Module):
         placeholder patch) and the target start is the batch's ``target_start``: the
         Duration Predictor does not use it, and the sampler encodes it separately.
         """
-        text = self.encode_text(batch["text_ids"], batch["text_mask"])
+        text = encoded_text
+        if text is None:
+            text = self.encode_text(batch["text_ids"], batch["text_mask"])
         # Single-request inference knows absent inputs before the transfer to CUDA.
         # The token encoders mask their outputs to zero before bias-free RMSNorm.
         # Match the original widths to keep the packed attention layout unchanged.
@@ -687,6 +690,7 @@ class TextToLatentRFDiT(nn.Module):
         delta_t: torch.Tensor | None = None,
         context_kv: ContextKV | None = None,
         modulations: torch.Tensor | None = None,
+        geometry=None,
     ) -> torch.Tensor:
         """Velocity for noisy latents under encoded conditions.
 
@@ -702,8 +706,7 @@ class TextToLatentRFDiT(nn.Module):
         use_checkpoint = self.gradient_checkpointing and self.training and context_kv is None
         store_every = max(0, int(self.gradient_checkpointing_store_every))
         # Each diffusion block uses the same absolute frame positions and key masks.
-        geometry = None
-        if not self.training:
+        if geometry is None and not self.training:
             geometry = self.blocks[0].attention.geometry(
                 conditions, latent_mask, attention_dtype=x.dtype if x.is_cuda else None
             )
