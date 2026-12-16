@@ -1,0 +1,31 @@
+server:
+  host: 127.0.0.1
+  port: 9880
+  log_level: info
+  max_queue_size: 16
+  queue_timeout: 120
+model:
+  path: models/Irodori-TTS-v5-Small
+  codec_path: models/Semantic-DACVAE-Japanese-32dim
+  device: auto
+  dtype: auto
+  codec_device: auto
+  warmup: true
+  performance_cores: true
+  cuda_graphs: true
+  gpu_steps: true
+  graph_cache_entries: 4
+inference:
+  seed: null
+  num_steps: null
+audio:
+  format: wav
+  speed: 1.0
+cache:
+  enabled: true
+  max_entries: 32
+voices:
+  directory: voices
+  default_voice: default
+compatibility:
+  advertise_default_voice: false

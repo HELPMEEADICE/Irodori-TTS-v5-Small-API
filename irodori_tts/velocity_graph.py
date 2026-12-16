@@ -1,0 +1,242 @@
+"""Replay the very same velocity kernels, with no padding or change in precision.
+
+The API serializes all calls on one runtime. A replay output is borrowed until the
+next invocation of that graph. This is safe only for independent CFG (one velocity
+per step). StepGraph also captures CFG, time lookup and the Euler update.
+"""
+import logging
+import time
+from collections import OrderedDict
+from dataclasses import fields, replace
+from weakref import WeakValueDictionary
+
+import torch
+from .devices import wait_for_stream
+
+
+class VelocityGraph:
+    def __init__(self, stream, model, x, tau, cond, mask, kv):
+        self.x = torch.empty_like(x)
+        self.t = torch.empty_like(tau)
+        self.mask = mask.clone()
+        self.cond = replace(cond, **{f.name: getattr(cond, f.name).clone() for f in fields(cond)})
+        if kv is None:
+            # For reusable step graphs, write projected context straight into
+            # the buffers read by the step. Projection runs once per request.
+            self.projection = torch.cuda.CUDAGraph()
+            with torch.cuda.stream(stream):
+                self.projection.capture_begin(capture_error_mode="thread_local")
+                try:
+                    self.kv = model.project_context(self.cond)
+                finally:
+                    self.projection.capture_end()
+            self.projection.replay()
+        else:
+            self.kv = [tuple(v.clone() for v in layer) for layer in kv]
+        self.graph = torch.cuda.CUDAGraph()
+        # Capture only. Replay happens on the caller's stream, after all copies.
+        with torch.cuda.stream(stream):
+            self.graph.capture_begin(capture_error_mode="thread_local")
+            try:
+                self.out = self.forward(model)
+            finally:
+                self.graph.capture_end()
+
+    def forward(self, model):
+        return model.velocity(self.x, self.t, self.cond, self.mask, context_kv=self.kv)
+
+    def refresh(self, cond, mask, kv=None):
+        self.mask.copy_(mask)
+        for f in fields(cond):
+            getattr(self.cond, f.name).copy_(getattr(cond, f.name))
+        if kv is None:
+            self.projection.replay()
+            return
+        for target, source in zip(self.kv, kv, strict=True):
+            for dst, src in zip(target, source, strict=True):
+                dst.copy_(src)
+
+    def __call__(self, x, tau):
+        self.x.copy_(x)
+        self.t.copy_(tau)
+        self.graph.replay()
+        return self.out
+
+
+def _modulation_table(stream, model, x, schedule, count):
+    """Keep the original GEMM batch size so BF16 rounding matches individual steps."""
+    t = x.new_empty(count)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        graph.capture_begin(capture_error_mode="thread_local")
+        try:
+            row = model.timestep_modulations(t)
+        finally:
+            graph.capture_end()
+    table = row.new_empty((len(schedule), *row.shape))
+    for pair, dest in zip(schedule, table, strict=True):
+        t.copy_(pair[:1])
+        graph.replay()
+        dest.copy_(row)
+    return table
+
+
+class StepGraph(VelocityGraph):
+    """One complete Euler step. The step index and latent state stay on the GPU."""
+    def __init__(self, stream, model, x, schedule, cond, mask, kv, scales, times):
+        self.scales = scales
+        count = len(scales) + 1
+        tables = model.velocity_graphs.tables
+        key = (times, count, x.dtype, x.device)
+        self.table = tables.get(key)
+        if self.table is None and times is not None:
+            self.table = _modulation_table(stream, model, x, schedule, count)
+            tables[key] = self.table
+        self.index = torch.zeros(1, dtype=torch.long, device=x.device)
+        super().__init__(stream, model, x, schedule, cond, mask, kv)
+
+    def forward(self, model):
+        pair = self.t.index_select(0, self.index).view(2)
+        count = 1 + len(self.scales)
+        t = pair[:1].to(self.x.dtype).expand(count).contiguous()
+        latent = self.x.repeat(count, 1, 1) if count > 1 else self.x
+        mods = None
+        if self.table is not None:
+            mods = self.table.index_select(0, self.index).view(len(model.blocks), 2, 3, count, 1, -1)
+        velocities = model.velocity(latent, t, self.cond, self.mask, context_kv=self.kv,
+                                    modulations=mods)
+        full = v = velocities[:1]
+        for j, scale in enumerate(self.scales, 1):
+            v = v + scale * (full - velocities[j:j+1])
+        self.x.add_(v * pair[1])
+        self.index.add_(1)
+        return self.x
+
+    def run(self, x, schedule, start, end):
+        self.x.copy_(x)
+        self.t.copy_(schedule)
+        self.index.fill_(start)
+        # No tensor work or host/device synchronization between graph launches.
+        replay = self.graph.replay
+        for _ in range(start, end):
+            replay()
+        return self.out
+
+
+class GraphCache:
+    def __init__(self, device, capacity):
+        self.stream = torch.cuda.Stream(device=device)
+        self.capacity = capacity
+        self.entries = OrderedDict()
+        # Step graphs own the tables. Evicting the last user also releases its table.
+        self.tables = WeakValueDictionary()
+        self.warmed = False
+        self.hits = 0
+        self.captures = 0
+        self.disabled = False
+        self.full_steps = True
+        self.gpu_steps = 0
+        self.dispatch_ms = 0.0
+
+    def run_steps(self, model, x, schedule, phases, times):
+        """Prepare all segments before advancing x so a capture failure can fall back."""
+        ready = []
+        # Short schedules rarely amortize building a table. Keep their graph
+        # independent of schedule values so linear and sway share the same graph.
+        if not (self.capacity and 32 <= len(times) <= 64):
+            times = None
+        for start, end, name, scales, cond, mask in phases:
+            key = ("step", name, scales, x.shape, x.dtype, x.device, schedule.shape, times,
+                   tuple((getattr(cond, f.name).shape, getattr(cond, f.name).dtype)
+                         for f in fields(cond)))
+            graph = self.entries.get(key)
+            if graph is None:
+                count = len(scales) + 1
+                kv = None
+                if not self.warmed or not self.capacity or x.shape[1] > 320:
+                    kv = model.project_context(cond)
+                if not self.warmed:
+                    # Initialize CUDA libraries once per runtime before capture.
+                    model.velocity(x.expand(count, -1, -1).contiguous(),
+                                   schedule[start, 0].to(x.dtype).expand(count).contiguous(),
+                                   cond, mask, context_kv=kv)
+                    self.warmed = True
+                try:
+                    graph = StepGraph(self.stream, model, x, schedule, cond, mask,
+                                      None if self.capacity and x.shape[1] <= 320 else kv,
+                                      scales, times)
+                except torch.cuda.OutOfMemoryError:
+                    raise
+                except RuntimeError as exc:
+                    logging.warning("Step capture unavailable, using velocity path: %s", exc)
+                    self.full_steps = False
+                    self.clear()
+                    return None
+                self.captures += 1
+                self.remember(key, graph, x, graph.kv)
+            else:
+                self.entries.move_to_end(key)
+                graph.refresh(cond, mask)
+                self.hits += 1
+            ready.append((start, end, graph))
+        begin = time.perf_counter()
+        for start, end, graph in ready:
+            x = graph.run(x, schedule, start, end)
+            self.gpu_steps += end-start
+        self.dispatch_ms = (time.perf_counter()-begin)*1000
+        # The runtime next synchronizes for sampling statistics. Block on the
+        # queued work here instead of spinning on a CPU core until it finishes.
+        wait_for_stream(x.device)
+        return x
+
+    def cacheable(self, x, kv):
+        return (self.capacity and x.shape[1] <= 320 and
+                sum(v.nbytes for layer in kv for v in layer) <= 48 * 1024**2)
+
+    def remember(self, key, graph, x, kv):
+        if self.cacheable(x, kv):
+            self.entries[key] = graph
+            while len(self.entries) > self.capacity:
+                self.entries.popitem(last=False)
+
+    def clear(self):
+        self.entries.clear()
+
+    def evaluate(self, model, name, local, x, tau, cond, mask, kv):
+        def eager():
+            return model.velocity(x, tau, cond, mask, context_kv=kv)
+
+        if self.disabled:
+            return eager()
+        if name not in local:
+            key = (name, x.shape, x.dtype, x.device, tau.shape, tau.dtype, mask.shape,
+                   tuple((getattr(cond, f.name).shape, getattr(cond, f.name).dtype)
+                         for f in fields(cond)))
+            if key in self.entries:
+                graph = self.entries[key]
+                self.entries.move_to_end(key)
+                graph.refresh(cond, mask, kv)
+                self.hits += 1
+                local[name] = graph
+            else:
+                # Warm this exact shape once so CUDA libraries initialize before capture.
+                local[name] = key
+                return eager()
+        graph = local[name]
+        if isinstance(graph, tuple):
+            key = graph
+            try:
+                graph = VelocityGraph(self.stream, model, x, tau, cond, mask, kv)
+            except torch.cuda.OutOfMemoryError:
+                self.clear()
+                raise
+            except RuntimeError as exc:
+                logging.warning("CUDA graph capture failed. Falling back to eager: %s", exc)
+                self.disabled = True
+                self.clear()
+                return eager()
+            self.captures += 1
+            local[name] = graph
+            # Avoid retaining graphs for long clips or large speaker conditions.
+            self.remember(key, graph, x, kv)
+        return graph(x, tau)
