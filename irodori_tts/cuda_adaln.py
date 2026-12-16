@@ -2,7 +2,7 @@
 import logging
 
 import torch
-from .cuda_rms import inverse_rms
+from .cuda_rms import checked_row_rms, inverse_rms, row_inverse_rms
 
 
 # Each (batch, frame) uses one RMS factor, with a common shift/scale per batch
@@ -105,6 +105,8 @@ def enable_adaln(model):
             result = residual(x.bfloat16(), shift, actual)
             if not torch.equal(result.view(torch.int16), expected.view(torch.int16)):
                 raise ValueError("BF16 gated residual mismatch")
+            norm_eps = layer.eps
+            row_kernel = checked_row_rms(device, width, norm_eps, rng)
     except torch.cuda.OutOfMemoryError:
         raise
     except Exception as exc:
@@ -117,7 +119,12 @@ def enable_adaln(model):
                 and all(t.device == device and t.dtype == torch.bfloat16
                         and t.shape == (x.shape[0], 1, x.shape[2]) and t.is_contiguous()
                         for t in (shift, scale))):
-            return _apply(kernel, x, inverse_rms(x, eps), shift, scale)
+            if (row_kernel is not None and eps == norm_eps and x.shape[-1] == 1280
+                    and x.shape[0] * x.shape[1] >= 32):
+                inv = row_inverse_rms(row_kernel, x)
+            else:
+                inv = inverse_rms(x, eps)
+            return _apply(kernel, x, inv, shift, scale)
         x = x.float()
         inv = torch.rsqrt((x * x).mean(dim=-1, keepdim=True) + eps)
         return (x * inv * scale + shift).bfloat16()

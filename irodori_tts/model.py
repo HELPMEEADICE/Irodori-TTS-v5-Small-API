@@ -137,15 +137,18 @@ class JointAttention(nn.Module):
         v = self.wv(x).reshape(b, n, self.heads, self.head_dim)
         if context_kv is None:
             context_kv = self.project_context(conditions)
-        keys, values = [k], [v]
-        for i in range(0, len(context_kv), 2):
-            keys.append(context_kv[i])
-            values.append(context_kv[i + 1])
+        pack = getattr(self, "pack_kv", None)
+        packed = pack(k, v, context_kv) if pack is not None and torch.is_inference_mode_enabled() else None
+        if packed is None:
+            keys = torch.cat((k, *context_kv[::2]), 1)
+            values = torch.cat((v, *context_kv[1::2]), 1)
+        else:
+            keys, values = packed
         # Independent condition dropout leaves arbitrary holes in the key mask.
         y = F.scaled_dot_product_attention(
             q.transpose(1, 2),
-            torch.cat(keys, 1).transpose(1, 2),
-            torch.cat(values, 1).transpose(1, 2),
+            keys.transpose(1, 2),
+            values.transpose(1, 2),
             attn_mask=allowed,
         )
         y = y.transpose(1, 2).reshape(b, n, d)

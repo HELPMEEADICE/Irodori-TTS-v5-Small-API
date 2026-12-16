@@ -17,12 +17,18 @@ SHORT_FRAMES = 320
 LONG_FRAMES = 1024
 
 
-def _long_graph_headroom(device):
+def _long_graph_headroom(device, *, shorter=False):
     """A completed long decode can leave several GiB idle in PyTorch's pool."""
     minimum = 4 * 1024**3
-    free, _ = torch.cuda.mem_get_info(device)
+    free, total = torch.cuda.mem_get_info(device)
     if free < minimum:
         idle = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+        # A shorter request can reuse large buffers left by the previous
+        # decoder. Keep at least 2 GiB of driver space for the private graph
+        # pools. Release idle blocks as before on smaller or busy devices.
+        if (shorter and total >= 15 * 1024**3 and free >= 2 * 1024**3
+                and idle >= 6 * 1024**3):
+            return True
         # Reclaim only on a cold long capture, and only if that could help.
         if idle >= max(minimum - free, 2 * 1024**3):
             torch.cuda.empty_cache()
@@ -244,7 +250,8 @@ class GraphCache:
             if graph is None:
                 if check_memory:
                     # Check only on a cold long request, never on a full hit.
-                    reusable = _long_graph_headroom(x.device)
+                    shorter = any(g.x.shape[1] > x.shape[1] for g in self.entries.values())
+                    reusable = _long_graph_headroom(x.device, shorter=shorter)
                     check_memory = False
                 count = len(scales) + 1
                 kv = None

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import torch
 
 from irodori_tts.cuda_adaln import enable_adaln
+from irodori_tts.cuda_rms import checked_row_rms, row_inverse_rms
 from irodori_tts.cuda_swiglu import enable_swiglu
 from irodori_tts.layers import LowRankAdaLN
 
@@ -13,6 +14,17 @@ def verify():
     device = torch.device("cuda", torch.cuda.current_device())
     dtype = torch.bfloat16
     rng = torch.Generator(device=device).manual_seed(2026)
+    reduction = checked_row_rms(device, 1280, 1e-6, rng)
+    if reduction is not None:
+        for rows in (32, 33, 397, 1200, 2556, 4097):
+            data = torch.randn((rows, 1280), generator=rng, device=device, dtype=dtype)
+            data[0].zero_()
+            expected = torch.rsqrt(data.float().square().mean(-1, keepdim=True) + 1e-6)
+            actual = row_inverse_rms(reduction, data)
+            assert torch.equal(expected.view(torch.int32), actual.view(torch.int32)), rows
+        print("Fused AdaLN FP32 reduction PASS")
+    else:
+        print("Fused AdaLN FP32 reduction unavailable, testing fallback")
     for width in (1280, 510):
         layer = LowRankAdaLN(width, 16, 1e-6).to(device=device, dtype=dtype)
         block = SimpleNamespace(attention_adaln=layer, mlp_adaln=layer,

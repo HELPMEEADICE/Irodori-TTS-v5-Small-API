@@ -1,5 +1,6 @@
-"""Optional CUDA inference kernel for the final RMSNorm operations and half RoPE."""
+"""Optional CUDA inference kernels for RMSNorm and half RoPE."""
 import logging
+import struct
 import torch
 from .cuda_rms import inverse_rms
 
@@ -82,6 +83,55 @@ extern "C" __global__ void norm_rope(
 """
 
 
+# Each warp keeps one head in registers through normalization and rotation.
+# Use the same lane layout as _MEAN and preserve the intermediate BF16 round.
+_WARP = r"""
+extern "C" __global__ void warp_rope(
+    const unsigned short *x, const unsigned short *w, const float *cosine,
+    const float *sine, unsigned short *out, int rows, int heads, int eps_bits) {
+    int row = blockIdx.x * 8 + threadIdx.y, lane = threadIdx.x;
+    if (row >= rows) return;
+    int head = row % heads;
+    float v[WIDTH/32], sum = 0.f;
+    #pragma unroll
+    for (int j = 0; j < WIDTH/32; ++j) {
+        int col = WIDTH == 64 ? lane + j*32 : lane*4 + j;
+        v[j] = fp(x[row * WIDTH + col]);
+        sum = __fadd_rn(sum, __fmul_rn(v[j], v[j]));
+    }
+    #pragma unroll
+    for (int delta = 16; delta; delta >>= 1)
+        sum = __fadd_rn(sum, __shfl_down_sync(0xffffffff, sum, delta));
+    float r = rsqrtf(__fadd_rn(__shfl_sync(0xffffffff, sum, 0) / WIDTH, __int_as_float(eps_bits)));
+    #pragma unroll
+    for (int j = 0; j < WIDTH/32; ++j) {
+        int col = WIDTH == 64 ? lane + j*32 : lane*4 + j;
+        v[j] = fp(bf(__fmul_rn(__fmul_rn(v[j], r), fp(w[head * WIDTH + col]))));
+    }
+    #pragma unroll
+    for (int j = 0; j < WIDTH/32; ++j) {
+        int col = WIDTH == 64 ? lane + j*32 : lane*4 + j;
+        float a = v[j];
+        if (head < heads / 2) {
+            float b = WIDTH == 64 ? __shfl_xor_sync(0xffffffff, a, 1) : v[j ^ 1];
+            int p = (row / heads) * WIDTH + col;
+            a = __fadd_rn(__fmul_rn(a, cosine[p]), __fmul_rn(b, sine[p]));
+        }
+        out[row * WIDTH + col] = bf(a);
+    }
+}
+"""
+
+
+def _warp_apply(kernel, x, norm, factors, eps_bits):
+    rows = x.numel() // x.shape[-1]
+    out = torch.empty_like(x)
+    kernel(grid=((rows + 7)//8, 1, 1), block=(32, 8, 1),
+           args=[x, norm.weight, *factors, out, rows, x.shape[-2], eps_bits],
+           stream=torch.cuda.current_stream(x.device))
+    return out
+
+
 def normalized_rotary(kernel, x, norm, factors):
     # Inputs are the contiguous DiT projections and paired, per-position
     # FP32 factors from JointAttention.geometry. Never read arbitrary strides.
@@ -93,6 +143,10 @@ def normalized_rotary(kernel, x, norm, factors):
                    or t.device != x.device for t in factors)):
         from .layers import half_rotary
         return half_rotary(norm(x), None, factors)
+    warp = getattr(norm, "warp_rope", None)
+    if (warp is not None and x.shape[-1] == warp[0] and norm.eps == warp[1]
+            and x.numel() // x.shape[-1] >= 32):
+        return _warp_apply(warp[2], x, norm, factors, warp[3])
     mean = getattr(norm, "mean_square_kernel", None)
     if mean is not None and x.shape[-1] == mean[0] and x.numel() // x.shape[-1] >= 32:
         inv = torch.rsqrt(_mean_square(mean[1], x) + norm.eps)
@@ -133,9 +187,25 @@ def enable_rotary(model):
     except Exception as exc:
         logging.warning("Optional CUDA rotary kernel unavailable: %s", exc)
         return False
+    warp = None
+    if mean is not None:
+        try:
+            with torch.cuda.device(device):
+                eps = first.q_norm.eps
+                bits = struct.unpack("i", struct.pack("f", eps))[0]
+                code = _SOURCE + _WARP.replace("WIDTH", str(first.head_dim))
+                fused = torch.cuda._compile_kernel(code, "warp_rope")
+                result = _warp_apply(fused, x, first.q_norm, factors, bits)
+                if torch.equal(result.view(torch.int16), expected.view(torch.int16)):
+                    warp = (first.head_dim, eps, fused, bits)
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except Exception as exc:
+            logging.warning("Optional warp rotary unavailable: %s", exc)
     for block in model.blocks:
         block.attention.rotary_kernel = kernel
         for norm in (block.attention.q_norm, getattr(block.attention, "k_norm", None)):
             if norm is not None and block.attention.head_dim == first.head_dim:
                 norm.mean_square_kernel = (first.head_dim, mean) if mean is not None else None
+                norm.warp_rope = warp
     return True

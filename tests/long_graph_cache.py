@@ -131,12 +131,22 @@ if __name__ == "__main__":
         assert [g.x.shape[1] for g in cache.entries.values()] == [320, 320, 1024, 1024]
         reclaim.assert_not_called()
         reserved.return_value = 10 << 30
+        memory.return_value = (3 << 30, 16 << 30)
+        exercise(cache, 500)
+        reclaim.assert_not_called()
+        assert [g.x.shape[1] for g in cache.entries.values()] == [320, 320, 500, 500]
+        # A longer request must still recover driver headroom.
         memory.side_effect = [(3 << 30, 16 << 30), (9 << 30, 16 << 30)]
         exercise(cache, 650)
         exercise(cache, 650)
         reclaim.assert_called_once()
         assert [g.x.shape[1] for g in cache.entries.values()] == [320, 320, 650, 650]
         memory.side_effect = None
+        for free, total in [(1, 16), (3, 12)]:
+            reclaim.reset_mock()
+            memory.return_value = (free << 30, total << 30)
+            assert not vg._long_graph_headroom("cuda", shorter=True)
+            reclaim.assert_called_once()
         for capacity, gib in [(0, 16), (1, 16), (4, 8)]:
             props.return_value.total_memory = gib << 30
             memory.return_value = (6 << 30, gib << 30)

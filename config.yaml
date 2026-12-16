@@ -15,6 +15,7 @@ model:
   cuda_graphs: true
   gpu_steps: true
   fused_rotary: true
+  fused_kv: true
   fused_adaln: true
   fused_swiglu: true
   fused_decoder: true
