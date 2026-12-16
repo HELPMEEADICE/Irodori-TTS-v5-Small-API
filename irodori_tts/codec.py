@@ -18,6 +18,35 @@ _CODEC_DEFAULT = object()
 FRAMES_PER_SECOND = 25
 
 
+def _compact_decoder(decoder: torch.nn.Module) -> None:
+    """Keep only the layers used by Irodori's fixed mono inference path."""
+    try:
+        from dacvae.model.dacvae import Decoder, DecoderBlock, Watermarker
+    except ImportError:
+        return
+
+    if (type(decoder) is not Decoder or not hasattr(decoder, "alpha")
+            or type(getattr(decoder, "wm_model", None)) is not Watermarker
+            or not decoder.model):
+        return
+    layers = [decoder.model[0]]
+    for stage in decoder.model[1:]:
+        if (type(stage) is not DecoderBlock or getattr(stage, "_chunk_size", None) != 2
+                or len(stage.block) != 12):
+            return
+        # DecoderBlock.forward selects alternating pairs in the pinned DACVAE.
+        layers.extend(stage.block[i] for i in (0, 1, 4, 5, 8, 9))
+
+    # Decoder.forward can now release each upsampler's input before the residual
+    # units run. The last such input alone takes ~1 GiB for 60 seconds of audio.
+    decoder.model = torch.nn.ModuleList(layers)
+    # The existing mono passthrough only calls encoder_block.forward_no_conv
+    # (uses .pre). Leave that entire path intact, including its final activation.
+    decoder.wm_model.encoder_block.post = None
+    decoder.wm_model.decoder_block = None
+    decoder.wm_model.msg_processor = None
+
+
 def coerce_latent_shape(latent: torch.Tensor, latent_dim: int) -> torch.Tensor:
     """
     Normalize a stored latent to (T, D): T frames of ``latent_dim`` values.
@@ -84,7 +113,10 @@ class DACVAECodec:
                 # Let DACVAE.load surface a clearer error if this is not a valid path/repo.
                 pass
 
-        model = DACVAE.load(location).eval().to(device)
+        model = DACVAE.load(location)
+        if torch.device(device).type == "cuda" and hasattr(model, "decoder"):
+            _compact_decoder(model.decoder)
+        model = model.eval().to(device)
         if dtype is not None:
             model = model.to(dtype=dtype)
 

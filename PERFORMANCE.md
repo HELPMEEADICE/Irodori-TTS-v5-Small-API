@@ -1,5 +1,46 @@
 # Windows 非流式推理优化
 
+## 2026-12-17 · 加载及推理显存
+
+对照 [ec39b36](https://github.com/HELPMEEADICE/Irodori-TTS-v5-Small-API/commit/ec39b36)，在 RTX 5080 Laptop GPU（16 GiB）上分别启动新旧服务。使用默认 BF16 主模型、FP32 解码器、40 步采样和 48 kHz WAV。下表为 PyTorch 统计，单位为 MiB。
+
+| 阶段 | 旧版 | 新版 | 减少 |
+|---|---:|---:|---:|
+| 权重加载阶段的已分配峰值 | 4689 | 2782 | 1907 |
+| 预热结束时已分配 | 2778 | 2718 | 60 |
+| 预热结束时预留 | 4896 | 3180 | 1716 |
+| 31–40 秒组的最高已分配峰值 | 7044 | 6282 | 762 |
+| 60 秒请求的已分配峰值 | 9154 | 8039 | 1115 |
+
+加载时逐张量转换精度和设备，避免在显卡上同时放入完整的 FP32 主模型。CUDA 解码器仅加载原有单声道路径会用到的模块，省去约 56 MiB 权重。解码时按原顺序逐层执行，让上采样的输入在残差计算前释放。此改动依赖项目锁定的 DACVAE 结构，遇到不匹配的解码块会保留原结构。CPU 解码器不变。
+
+预留显存包含可复用缓存，随请求顺序和回收时机变化。按每条请求结束时的统计，长句测试最大预留值从 14554 降至 14174 MiB，混合长度测试从 11934 升至 12852 MiB。为避免影响延迟，保留原有显存回收策略。
+
+混合长度测试跑两轮，第二轮交换新旧服务的测试顺序。长句测试跑一轮。95 对请求的 WAV SHA256 全部一致，每对中新版的已分配显存峰值均更低。长句测试另比对了 23 对原始 FP32 波形的 SHA256，全部一致。95 条请求的累计引擎耗时（`total_s`）为 56.663 → 56.661 秒，累计 HTTP 耗时为 57.971 → 57.938 秒。整体速度持平，个别请求有波动。
+
+| 分组 | 请求对数 | 旧版 HTTP 中位数 | 新版 HTTP 中位数 |
+|---|---:|---:|---:|
+| 混合测试中的短句 | 40 | 99.8 ms | 98.4 ms |
+| 混合测试中的变长及自动时长 | 32 | 791.7 ms | 792.9 ms |
+| 长句测试的首次参考短句 | 1 | 581.8 ms | 667.2 ms |
+| 31–40 秒 | 18 | 1147.8 ms | 1144.1 ms |
+| 42、48、55、60 秒 | 4 | 1830.0 ms | 1791.7 ms |
+
+在 33、397、600、852 帧上分别测试 10 组随机输入，原始、融合、精简后融合三种解码路径的 FP32 波形均逐位一致。852 帧的解码临时显存峰值从 3600 降至 3001 MiB，融合解码耗时中位数从 269.0 变为 269.5 ms。
+
+复测前准备好 `outputs/benchmark/声音 A.wav`，将旧版的 `api` 和 `irodori_tts` 目录放在 `cache/baseec39` 下。
+
+```bat
+build_venv\python.exe -B -X utf8 tests\move_module.py
+build_venv\python.exe -B -X utf8 tests\decoder_compare.py
+build_venv\python.exe -B -X utf8 tests\variable_http.py mem-short-base cache/baseec39
+build_venv\python.exe -B -X utf8 tests\variable_http.py mem-short-new . --compare outputs/variable-mem-short-base.json
+build_venv\python.exe -B -X utf8 tests\variable_http.py mem-short-new2 . --compare outputs/variable-mem-short-base.json
+build_venv\python.exe -B -X utf8 tests\variable_http.py mem-short-base2 cache/baseec39 --compare outputs/variable-mem-short-base.json
+build_venv\python.exe -B -X utf8 tests\variable_http.py mem-base cache/baseec39 --over-30
+build_venv\python.exe -B -X utf8 tests\variable_http.py mem-new . --over-30 --compare outputs/variable-mem-base.json
+```
+
 ## 2026-12-17 · 30 秒以上长句
 
 在 RTX 5080 Laptop GPU（16 GiB）上分别启动 [6e946b2](https://github.com/HELPMEEADICE/Irodori-TTS-v5-Small-API/commit/6e946b2) 和新版服务。保留 40 步采样、BF16 主模型、FP32 解码及 48 kHz WAV。先用同一参考音频合成一条短句，再交替变换日文文本和音频长度，最后连续生成 42、48、55、60 秒音频。计时不含启动及首次参考短句，包含每种新形状的校验和收取完整 WAV。

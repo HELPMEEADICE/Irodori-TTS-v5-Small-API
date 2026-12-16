@@ -98,22 +98,12 @@ def move_module(
     """Move ``module`` to ``device`` and cast its floating-point parameters and buffers to
     ``dtype``. Tensors of other dtypes (token ids, masks, packed integer weights of a
     quantized model) keep theirs, and the ``Parameter`` objects stay the same."""
-    module.to(device=device)
-    with torch.no_grad():
-        for param in module.parameters():
-            if param.is_floating_point() and param.dtype != dtype:
-                param.data = param.data.to(device=device, dtype=dtype)
-                if param.grad is not None:
-                    param.grad.data = param.grad.data.to(device=device, dtype=dtype)
-        for child in module.modules():
-            for name, buffer in child._buffers.items():
-                if buffer is None:
-                    continue
-                if buffer.is_floating_point() and buffer.dtype != dtype:
-                    child._buffers[name] = buffer.to(device=device, dtype=dtype)
-                elif buffer.device != device:
-                    child._buffers[name] = buffer.to(device=device)
-    return module
+    # Convert during transfer so the entire FP32 checkpoint never occupies VRAM.
+    # Module.to(dtype=...) would also cast complex rotary buffers to real values.
+    def convert(tensor: torch.Tensor) -> torch.Tensor:
+        return tensor.to(device=device, dtype=dtype if tensor.is_floating_point() else None)
+
+    return module._apply(convert)
 
 
 def wait_for_stream(device: torch.device) -> None:
