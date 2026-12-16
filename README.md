@@ -39,9 +39,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\build_runtime.ps
 1. 将完整 ZIP64 包解压到独立的可写目录。预留至少 12 GB 解压空间，若同时保存压缩文件建议留 22 GB。推荐 Windows x64、16 GB 以上内存、兼容 CUDA 12.8 的 NVIDIA 驱动和 8 GB 以上显存。8 GB 为建议值，实测设备为 RTX 5080 Laptop 16 GB。
 2. **完整包可直接离线启动**。NoModel 包需联网双击 `download_models.bat`，看到全部校验通过再继续。`check_env.bat` 测试 CUDA，不会下载资源。无需安装 Python、Git、FFmpeg、CUDA Toolkit 或修改 PATH。
 3. 双击 `run-small.bat`。首次启动可能需要等待驱动、杀毒软件及模型初始化。看到 `Application startup complete` 后打开 [健康检查](http://127.0.0.1:9880/healthz)。返回 JSON 表示预热已完成。用 Ctrl+C 停止。
-4. 需要减少推理显存时用 `run-small-lowvram.bat`，将 Codec 放到 CPU。加载主模型时仍可能需要约 4.6 GiB 张量显存。服务运行后双击 `benchmark.bat`，在 `outputs/benchmark` 查看音频和 results.json。普通 API 请求只把结果交给调用方。
+4. 需要进一步减少推理显存时用 `run-small-lowvram.bat`，将 Codec 放到 CPU。服务运行后双击 `benchmark.bat`，在 `outputs/benchmark` 查看音频和 results.json。普通 API 请求只把结果交给调用方。
 
-实测 BF16 预热后张量常驻约 3.0 GiB，PyTorch 另有显存预留。详见 [推理分阶段计时与显存](BENCHMARK.md)。配套 Python 3.12.10、torch 和 torchaudio 2.10.0+cu128，包含 sm_120。没有强制启用独立 FlashAttention 或 torch.compile。使用上游 SDPA 路径和上下文 KV 缓存。
+当前源码默认配置在 RTX 5080 Laptop 上预热后张量常驻约 2.65 GiB。连续合成不同长度的音频时，服务复用 CUDA 图和解码缓冲区。合成长句后，PyTorch 会保留部分空闲显存供后续请求使用。详见 [混合长度测试与回退设置](PERFORMANCE.md)。配套 Python 3.12.10、torch 和 torchaudio 2.10.0+cu128，包含 sm_120。没有强制启用独立 FlashAttention 或 torch.compile。使用上游 SDPA 路径和上下文 KV 缓存。
 
 ## 配置、模型与修复
 

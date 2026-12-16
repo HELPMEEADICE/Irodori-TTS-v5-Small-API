@@ -1,5 +1,45 @@
 # Windows 非流式推理优化
 
+## 2026-12-17 · 混合长度连续推理的预留显存
+
+在 RTX 5080 Laptop GPU（16 GiB）上与 [61c570f](https://github.com/HELPMEEADICE/Irodori-TTS-v5-Small-API/commit/61c570f) 对照。每次独立启动服务，保留 40 步采样、BF16 主模型、FP32 解码和 48 kHz WAV。混合测试每轮连续请求 48 次，时长 1.32–32 秒，按正序、倒序、再正序执行并轮换日语文本。第一轮先测旧版，第二轮先测新版。长句组先合成一条参考短句，再连续测试 31–60 秒音频。
+
+| 实测项目 | 旧版 | 新版 |
+|---|---:|---:|
+| 两轮混合测试的最高预留显存 | 11102 MiB | 6856 MiB |
+| 混合测试每次请求结束时的平均预留显存 | 9046 MiB | 6671 MiB |
+| 混合测试的最高已分配显存 | 5576 MiB | 5575 MiB |
+| 混合测试 96 条累计推理耗时 | 83.62 s | 82.19 s |
+| 混合测试 HTTP 中位数 | 893.8 ms | 889.6 ms |
+| 长句组最高预留显存 | 14174 MiB | 9504 MiB |
+| 长句组最高已分配显存 | 8039 MiB | 8039 MiB |
+| 长句组 23 条累计推理耗时 | 34.43 s | 32.47 s |
+
+预留峰值使用 PyTorch 的 `max_memory_reserved()`，包含活跃张量和空闲缓存，不含其他进程和驱动占用。新版混合测试第 16、32、48 条完成时分别预留 6840、6852、6856 MiB。119 对原始 FP32 波形和 WAV 的 SHA256 全部一致，CUDA 图命中数、捕获数和 GPU 采样步数逐条一致。
+
+累计推理耗时取响应头中的 `total_s`，从请求推理开始计至解码完成。混合测试第一轮为 41.66 → 40.14 秒，反向复测为 41.96 → 42.05 秒。GPU 频率有波动，整体未观察到持续减速。首次扩容需要分配显存，部分请求的解码用时会上升。例如长句组最后四条的解码合计为 1.61 → 1.86 秒，包含采样的推理合计为 8.77 → 8.58 秒。
+
+### 实现与回退
+
+- CUDA FP32 融合解码器使用独立显存池。单候选达到 96 帧后按需要扩容，预留约 12.5% 的帧数余量，按 16 帧对齐，最多按 1536 帧估算。按卷积工作区和激活大小准备两块可拆分显存。实际输入不补帧。池内显存不足时释放池并用原路径重试。
+- 完整采样步的临时工作区在同一引擎内串行复用。状态和跨步输出单独保存。条件投影、位置和调制表使用独立池，旧图释放后才允许其他图使用该池。没有在每条请求后清空缓存。
+- 需要 PyTorch 原生 CUDA 分配器。启动后可查看 `/healthz` 的 `info.decoder_pool` 和 `info.graph_pools`。将 `model.reuse_cuda_pools` 设置为 `false` 并重启可关闭两项优化。低显存模式的 CPU 解码不使用 CUDA 解码池。
+
+### 复测
+
+准备 `outputs/benchmark/声音 A.wav`，将旧提交的 `api` 和 `irodori_tts` 放入 `cache/base61c`。测试程序会启动独立的本地服务并在完成后关闭。
+
+```bat
+build_venv\python.exe -B -X utf8 tests\cuda_pools.py
+build_venv\python.exe -B -X utf8 tests\long_graph_cache.py
+build_venv\python.exe -B -X utf8 tests\variable_http.py mix-base cache/base61c --mixed
+build_venv\python.exe -B -X utf8 tests\variable_http.py mix-pools . --mixed --compare outputs/variable-mix-base.json
+build_venv\python.exe -B -X utf8 tests\variable_http.py mix-pools2 . --mixed --compare outputs/variable-mix-base.json
+build_venv\python.exe -B -X utf8 tests\variable_http.py mix-base2 cache/base61c --mixed --compare outputs/variable-mix-base.json
+build_venv\python.exe -B -X utf8 tests\variable_http.py base-long cache/base61c --over-30
+build_venv\python.exe -B -X utf8 tests\variable_http.py pools-long . --over-30 --compare outputs/variable-base-long.json
+```
+
 ## 2026-12-17 · 加载及推理显存
 
 对照 [ec39b36](https://github.com/HELPMEEADICE/Irodori-TTS-v5-Small-API/commit/ec39b36)，在 RTX 5080 Laptop GPU（16 GiB）上分别启动新旧服务。使用默认 BF16 主模型、FP32 解码器、40 步采样和 48 kHz WAV。下表为 PyTorch 统计，单位为 MiB。

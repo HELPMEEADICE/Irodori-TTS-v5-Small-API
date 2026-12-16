@@ -46,7 +46,7 @@ class _Projection:
         self.cond = _clone_conditions(cond)
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.stream(stream):
-            self.graph.capture_begin(capture_error_mode="thread_local")
+            self.graph.capture_begin(pool=model.velocity_graphs.idle_pool(), capture_error_mode="thread_local")
             try:
                 self.kv = model.project_context(self.cond)
             finally:
@@ -60,7 +60,8 @@ class _Projection:
 
 
 class VelocityGraph:
-    def __init__(self, stream, model, x, tau, cond, mask, kv, *, single_use=False, projection=None):
+    def __init__(self, stream, model, x, tau, cond, mask, kv, *, single_use=False, projection=None,
+                 scratch_pool=None):
         self.x = torch.empty_like(x)
         self.t = torch.empty_like(tau)
         self.mask = mask.clone()
@@ -79,7 +80,8 @@ class VelocityGraph:
         # and recompute once after updating this request's masks and offsets.
         self.geometry_graph = torch.cuda.CUDAGraph()
         with torch.cuda.stream(stream):
-            self.geometry_graph.capture_begin(capture_error_mode="thread_local")
+            self.geometry_graph.capture_begin(pool=model.velocity_graphs.idle_pool(),
+                                              capture_error_mode="thread_local")
             try:
                 self.geometry = model.blocks[0].attention.geometry(
                     self.cond, self.mask, attention_dtype=x.dtype
@@ -90,7 +92,7 @@ class VelocityGraph:
         self.graph = torch.cuda.CUDAGraph()
         # Capture only. Replay happens on the caller's stream, after all copies.
         with torch.cuda.stream(stream):
-            self.graph.capture_begin(capture_error_mode="thread_local")
+            self.graph.capture_begin(pool=scratch_pool, capture_error_mode="thread_local")
             try:
                 self.out = self.forward(model)
             finally:
@@ -124,7 +126,7 @@ def _modulation_table(stream, model, x, schedule, count):
     t = x.new_empty(count)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.stream(stream):
-        graph.capture_begin(capture_error_mode="thread_local")
+        graph.capture_begin(pool=model.velocity_graphs.idle_pool(), capture_error_mode="thread_local")
         try:
             row = model.timestep_modulations(t)
         finally:
@@ -158,8 +160,15 @@ class StepGraph(VelocityGraph):
                 projections[projection_key] = projection
             else:
                 projection.refresh(cond)
+        # Step replays are serialized. Only their scratch storage can overlap:
+        # x and index are allocated outside capture, and geometry and KV have
+        # separate pools. No tensor allocated during a step escapes its replay.
+        pool = None
+        if model.velocity_graphs.reuse_pools:
+            pool = next((g.graph.pool() for g in model.velocity_graphs.entries.values()
+                         if isinstance(g, StepGraph)), None)
         super().__init__(stream, model, x, schedule, cond, mask, kv,
-                         single_use=kv is not None, projection=projection)
+                         single_use=kv is not None, projection=projection, scratch_pool=pool)
 
     def forward(self, model):
         pair = self.t.index_select(0, self.index).view(2)
@@ -193,9 +202,11 @@ class StepGraph(VelocityGraph):
 
 
 class GraphCache:
-    def __init__(self, device, capacity):
+    def __init__(self, device, capacity, *, reuse_pools=False):
         self.stream = torch.cuda.Stream(device=device)
         self.capacity = capacity
+        self.reuse_pools = reuse_pools
+        self.pools = []
         # Long captures retain private scratch buffers through codec decode.
         # Keep the previous memory policy on smaller cards.
         self.step_frame_limit = SHORT_FRAMES
@@ -213,6 +224,20 @@ class GraphCache:
         self.gpu_steps = 0
         self.dispatch_ms = 0.0
         self.prepare_ms = 0.0
+
+    def idle_pool(self):
+        # A live graph holds a reference to its pool. Reuse its blocks only
+        # after eviction and completion of the last replay (run_steps waits).
+        if not self.reuse_pools:
+            return None
+        for pool in self.pools:
+            if pool.use_count() == 1:
+                return pool.id
+        if len(self.pools) >= 2 * self.capacity + 4:
+            return None
+        pool = torch.cuda.MemPool()
+        self.pools.append(pool)
+        return pool.id
 
     def run_steps(self, model, x, schedule, phases, times):
         """Launch each segment while preparing the next one on the host.
@@ -320,6 +345,7 @@ class GraphCache:
 
     def clear(self):
         self.entries.clear()
+        self.pools.clear()
 
     def evaluate(self, model, name, local, x, tau, cond, mask, kv):
         def eager():

@@ -18,6 +18,7 @@ from irodori_tts.cuda_rotary import enable_rotary
 from irodori_tts.cuda_adaln import enable_adaln
 from irodori_tts.cuda_swiglu import enable_swiglu
 from irodori_tts.cuda_decoder import enable_fused_decoder
+from irodori_tts.codec import DecodePool
 from irodori_tts.cuda_kv import enable_kv
 from irodori_tts.long_projections import enable_long_projections
 
@@ -61,13 +62,19 @@ class Engine:
         self.cache = self.runtime._reference_wavs
         fused_decoder = (codec.startswith("cuda") and cfg.get("fused_decoder", True)
                          and enable_fused_decoder(self.runtime.codec.model.decoder))
+        reuse_pools = (self.cuda and cfg.get("reuse_cuda_pools", True)
+                       and hasattr(torch.cuda, "MemPool") and hasattr(torch.cuda.MemPool, "use_count")
+                       and torch.cuda.get_allocator_backend() == "native")
+        if (fused_decoder and reuse_pools and self.runtime.codec.dtype == torch.float32
+                and self.runtime.codec.model.hop_length == 1920):
+            self.runtime.codec.decode_pool = DecodePool()
         self.prefer_fast = device.startswith("cuda") and cfg["performance_cores"]
         self.graphs = None
         fused_rotary = fused_kv = long_projections = False
         fused_adaln = fused_swiglu = False
         if device.startswith("cuda") and cfg["cuda_graphs"] and dtype == "bfloat16":
             capacity = max(0, min(8, int(cfg["graph_cache_entries"]))) if config["cache"]["enabled"] else 0
-            self.graphs = GraphCache(self.runtime.model_device, capacity)
+            self.graphs = GraphCache(self.runtime.model_device, capacity, reuse_pools=reuse_pools and capacity > 0)
             self.graphs.full_steps = cfg["gpu_steps"]
             self.runtime.model.velocity_graphs = self.graphs
             if cfg.get("long_projections", True) and self.graphs.full_steps:
@@ -87,6 +94,8 @@ class Engine:
         self.info = dict(device=device, dtype=dtype, codec_device=codec, fused_rotary=fused_rotary,
                          fused_adaln=fused_adaln, fused_swiglu=fused_swiglu,
                          fused_decoder=fused_decoder, fused_kv=fused_kv, codec_dtype=str(self.runtime.codec.dtype),
+                         decoder_pool=self.runtime.codec.decode_pool is not None,
+                         graph_pools=bool(self.graphs and self.graphs.reuse_pools),
                          long_projections=long_projections, load_peak_mib=self.memory()["peak_mib"],
                          gpu=torch.cuda.get_device_name() if self.cuda else None,
                          sample_rate=self.runtime.codec.sample_rate, load_s=perf_counter()-start)
@@ -130,6 +139,8 @@ class Engine:
             with performance_cores(self.prefer_fast) as on_fast:
                 result = self.runtime.synthesize(req, log_fn=None if warmup else log_duration)
         except torch.cuda.OutOfMemoryError:
+            if self.runtime.codec.decode_pool is not None:
+                self.runtime.codec.decode_pool.clear()
             if graphs:
                 graphs.clear()
         else:

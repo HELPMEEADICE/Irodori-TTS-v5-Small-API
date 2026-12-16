@@ -18,6 +18,48 @@ _CODEC_DEFAULT = object()
 FRAMES_PER_SECOND = 25
 
 
+class DecodePool:
+    """Isolate the serial API's large FP32 convolution buffers from RF allocations."""
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.pool = None
+        self.capacity = 0
+
+    def _grow(self, frames, device):
+        # Replace the old pool instead of accumulating segments for every
+        # new length. Leave 12.5% room for nearby lengths, rounded to 16 frames.
+        self.clear()
+        limit = min(1536, ((frames * 9 + 127) // 128) * 16)
+        with torch.cuda.device(device):
+            self.pool = torch.cuda.MemPool(use_on_oom=True)
+        with torch.cuda.use_mem_pool(self.pool, device=device):
+            # The last DACVAE stage has 96 FP32 channels at 1920 samples/frame.
+            # Three activations and a ~2x cuDNN workspace dominate the peak.
+            # Prime two splittable segments, smallest first. Each temporary
+            # dies immediately. No audio padding, initialization or copies.
+            activation = limit * 1920 * 96 * 4
+            for n in (2, 3):
+                torch.empty(n * activation + (8 << 20), device=device, dtype=torch.uint8)
+        self.capacity = limit
+
+    def decode(self, model, z):
+        frames = z.shape[-1]
+        if (self.pool is None and frames < 96) or frames > 1536 or z.shape[0] != 1:
+            return model.decode(z)
+        try:
+            if frames > self.capacity:
+                self._grow(frames, z.device)
+            with torch.cuda.use_mem_pool(self.pool, device=z.device):
+                return model.decode(z)
+        except torch.cuda.OutOfMemoryError:
+            # Retry outside the exception so traceback-held buffers have died.
+            self.clear()
+        return model.decode(z)
+
+
 def _compact_decoder(decoder: torch.nn.Module) -> None:
     """Keep only the layers used by Irodori's fixed mono inference path."""
     try:
@@ -82,6 +124,7 @@ class DACVAECodec:
     deterministic_encode: bool
     deterministic_decode: bool
     normalize_db: float | None
+    decode_pool: DecodePool | None = None
 
     @classmethod
     def load(
@@ -312,6 +355,8 @@ class DACVAECodec:
         if latent.ndim != 3:
             raise ValueError(f"Expected latent ndim=3, got shape={tuple(latent.shape)}")
         z = latent.transpose(1, 2).contiguous().to(self.device, dtype=self.dtype)  # (B, D, T)
+        if self.decode_pool is not None:
+            return self.decode_pool.decode(self.model, z)
         return self.model.decode(z)
 
     def encode_file(self, path: str | Path) -> torch.Tensor:
