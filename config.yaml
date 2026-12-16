@@ -14,6 +14,7 @@ model:
   performance_cores: true
   cuda_graphs: true
   gpu_steps: true
+  fused_rotary: true
   graph_cache_entries: 4
 inference:
   seed: null

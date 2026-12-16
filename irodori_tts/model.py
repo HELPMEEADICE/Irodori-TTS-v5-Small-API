@@ -19,6 +19,7 @@ from torch.utils.checkpoint import checkpoint as _torch_checkpoint
 
 from .conditions import CONDITION_NAMES, Conditions
 from .config import ModelConfig
+from .cuda_rotary import normalized_rotary
 from .duration_predictor import DurationPredictor
 from .duration_units import scope_token_pairs
 from .encoders import LatentEncoder, PretrainedConditionProjector, PretrainedTextBackbone
@@ -123,8 +124,16 @@ class JointAttention(nn.Module):
         ``context_kv`` is ``project_context(conditions)`` when the caller has it."""
         b, n, d = x.shape
         positions, factors, allowed = geometry or self.geometry(conditions, mask)
-        q = half_rotary(self.q_norm(self.wq(x).reshape(b, n, self.heads, self.head_dim)), positions, factors)
-        k = half_rotary(self.k_norm(self.wk(x).reshape(b, n, self.heads, self.head_dim)), positions, factors)
+        kernel = getattr(self, "rotary_kernel", None)
+        if (kernel is not None and torch.is_inference_mode_enabled() and x.is_cuda
+                and x.dtype == torch.bfloat16 and factors[0].ndim == 5):
+            q = normalized_rotary(kernel, self.wq(x).view(b, n, self.heads, self.head_dim),
+                                  self.q_norm, factors)
+            k = normalized_rotary(kernel, self.wk(x).view(b, n, self.heads, self.head_dim),
+                                  self.k_norm, factors)
+        else:
+            q = half_rotary(self.q_norm(self.wq(x).reshape(b, n, self.heads, self.head_dim)), positions, factors)
+            k = half_rotary(self.k_norm(self.wk(x).reshape(b, n, self.heads, self.head_dim)), positions, factors)
         v = self.wv(x).reshape(b, n, self.heads, self.head_dim)
         if context_kv is None:
             context_kv = self.project_context(conditions)

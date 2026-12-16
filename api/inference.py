@@ -14,6 +14,7 @@ from irodori_tts.request import DEFAULT_RF_STEPS
 from .compatibility import paths
 from .scheduling import performance_cores
 from irodori_tts.velocity_graph import GraphCache
+from irodori_tts.cuda_rotary import enable_rotary
 
 # Inherit upstream types/defaults. Do not expose tensor deserialization through HTTP.
 EXCLUDE = {"ref_latent", "ref_latents", "ref_embed", "continuation_latent", "lora_adapter",
@@ -55,16 +56,19 @@ class Engine:
         self.cache = self.runtime._reference_wavs
         self.prefer_fast = device.startswith("cuda") and cfg["performance_cores"]
         self.graphs = None
+        fused_rotary = False
         if device.startswith("cuda") and cfg["cuda_graphs"] and dtype == "bfloat16":
             capacity = max(0, min(8, int(cfg["graph_cache_entries"]))) if config["cache"]["enabled"] else 0
             self.graphs = GraphCache(self.runtime.model_device, capacity)
             self.graphs.full_steps = cfg["gpu_steps"]
             self.runtime.model.velocity_graphs = self.graphs
+            if cfg.get("fused_rotary", True):
+                fused_rotary = enable_rotary(self.runtime.model)
         self.cache.max_entries = int(config["cache"]["max_entries"]) if config["cache"]["enabled"] else 0
         self.defaults = config["inference"]
         if self.cuda:
             torch.cuda.synchronize()
-        self.info = dict(device=device, dtype=dtype, codec_device=codec,
+        self.info = dict(device=device, dtype=dtype, codec_device=codec, fused_rotary=fused_rotary,
                          codec_dtype=str(self.runtime.codec.dtype), load_peak_mib=self.memory()["peak_mib"],
                          gpu=torch.cuda.get_device_name() if self.cuda else None,
                          sample_rate=self.runtime.codec.sample_rate, load_s=perf_counter()-start)

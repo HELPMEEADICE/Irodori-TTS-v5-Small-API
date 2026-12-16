@@ -13,9 +13,25 @@ from weakref import WeakValueDictionary
 import torch
 from .devices import wait_for_stream
 
+SHORT_FRAMES = 320
+LONG_FRAMES = 1024
+
+
+def _long_graph_headroom(device):
+    """A completed long decode can leave several GiB idle in PyTorch's pool."""
+    minimum = 4 * 1024**3
+    free, _ = torch.cuda.mem_get_info(device)
+    if free < minimum:
+        idle = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+        # Reclaim only on a cold long capture, and only if that could help.
+        if idle >= max(minimum - free, 2 * 1024**3):
+            torch.cuda.empty_cache()
+            free, _ = torch.cuda.mem_get_info(device)
+    return free >= minimum
+
 
 class VelocityGraph:
-    def __init__(self, stream, model, x, tau, cond, mask, kv):
+    def __init__(self, stream, model, x, tau, cond, mask, kv, *, single_use=False):
         self.x = torch.empty_like(x)
         self.t = torch.empty_like(tau)
         self.mask = mask.clone()
@@ -31,6 +47,10 @@ class VelocityGraph:
                 finally:
                     self.projection.capture_end()
             self.projection.replay()
+        elif single_use:
+            # This step graph cannot outlive the request. Keep the original
+            # projections alive directly, without allocating a second KV set.
+            self.kv = kv
         else:
             self.kv = [tuple(v.clone() for v in layer) for layer in kv]
         self.graph = torch.cuda.CUDAGraph()
@@ -93,7 +113,7 @@ class StepGraph(VelocityGraph):
             self.table = _modulation_table(stream, model, x, schedule, count)
             tables[key] = self.table
         self.index = torch.zeros(1, dtype=torch.long, device=x.device)
-        super().__init__(stream, model, x, schedule, cond, mask, kv)
+        super().__init__(stream, model, x, schedule, cond, mask, kv, single_use=kv is not None)
 
     def forward(self, model):
         pair = self.t.index_select(0, self.index).view(2)
@@ -127,6 +147,11 @@ class GraphCache:
     def __init__(self, device, capacity):
         self.stream = torch.cuda.Stream(device=device)
         self.capacity = capacity
+        # Long captures retain private scratch buffers through codec decode.
+        # Keep the previous memory policy on smaller cards.
+        self.step_frame_limit = SHORT_FRAMES
+        if capacity >= 2 and torch.cuda.get_device_properties(device).total_memory >= 12 * 1024**3:
+            self.step_frame_limit = LONG_FRAMES
         self.entries = OrderedDict()
         # Step graphs own the tables. Evicting the last user also releases its table.
         self.tables = WeakValueDictionary()
@@ -141,6 +166,9 @@ class GraphCache:
     def run_steps(self, model, x, schedule, phases, times):
         """Prepare all segments before advancing x so a capture failure can fall back."""
         ready = []
+        prepared = {}
+        reusable = self.capacity and x.shape[1] <= self.step_frame_limit
+        check_memory = reusable and x.shape[1] > SHORT_FRAMES
         # Short schedules rarely amortize building a table. Keep their graph
         # independent of schedule values so linear and sway share the same graph.
         if not (self.capacity and 32 <= len(times) <= 64):
@@ -149,11 +177,20 @@ class GraphCache:
             key = ("step", name, scales, x.shape, x.dtype, x.device, schedule.shape, times,
                    tuple((getattr(cond, f.name).shape, getattr(cond, f.name).dtype)
                          for f in fields(cond)))
+            # A guidance interval may use the same branch before and after
+            # the guided segment. Its input conditions are identical here.
+            if key in prepared:
+                ready.append((start, end, prepared[key]))
+                continue
             graph = self.entries.get(key)
             if graph is None:
+                if check_memory:
+                    # Check only on a cold long request, never on a full hit.
+                    reusable = _long_graph_headroom(x.device)
+                    check_memory = False
                 count = len(scales) + 1
                 kv = None
-                if not self.warmed or not self.capacity or x.shape[1] > 320:
+                if not self.warmed or not reusable:
                     kv = model.project_context(cond)
                 if not self.warmed:
                     # Initialize CUDA libraries once per runtime before capture.
@@ -163,7 +200,7 @@ class GraphCache:
                     self.warmed = True
                 try:
                     graph = StepGraph(self.stream, model, x, schedule, cond, mask,
-                                      None if self.capacity and x.shape[1] <= 320 else kv,
+                                      None if reusable else kv,
                                       scales, times)
                 except torch.cuda.OutOfMemoryError:
                     raise
@@ -173,11 +210,13 @@ class GraphCache:
                     self.clear()
                     return None
                 self.captures += 1
-                self.remember(key, graph, x, graph.kv)
+                if reusable:
+                    self.remember(key, graph, x, graph.kv)
             else:
                 self.entries.move_to_end(key)
                 graph.refresh(cond, mask)
                 self.hits += 1
+            prepared[key] = graph
             ready.append((start, end, graph))
         begin = time.perf_counter()
         for start, end, graph in ready:
@@ -189,15 +228,22 @@ class GraphCache:
         wait_for_stream(x.device)
         return x
 
-    def cacheable(self, x, kv):
-        return (self.capacity and x.shape[1] <= 320 and
-                sum(v.nbytes for layer in kv for v in layer) <= 48 * 1024**2)
-
     def remember(self, key, graph, x, kv):
-        if self.cacheable(x, kv):
-            self.entries[key] = graph
-            while len(self.entries) > self.capacity:
-                self.entries.popitem(last=False)
+        long_clip = x.shape[1] > SHORT_FRAMES
+        if not self.capacity or (long_clip and not isinstance(graph, StepGraph)):
+            return
+        limit = (128 if long_clip else 48) * 1024**2
+        if sum(v.nbytes for layer in kv for v in layer) > limit:
+            return
+        if long_clip:
+            # At most one typical pair of guided/unguided long graphs. They
+            # also count against the normal, user-configured LRU capacity.
+            long_keys = [k for k, g in self.entries.items() if g.x.shape[1] > SHORT_FRAMES]
+            if len(long_keys) >= 2:
+                del self.entries[long_keys[0]]
+        self.entries[key] = graph
+        while len(self.entries) > self.capacity:
+            self.entries.popitem(last=False)
 
     def clear(self):
         self.entries.clear()

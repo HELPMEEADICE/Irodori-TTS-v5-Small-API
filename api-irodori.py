@@ -1,6 +1,7 @@
 import os
 import socket
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from api.config import isolate, settings
 
 
@@ -8,7 +9,9 @@ def main():
     isolate()
     cfg = settings()
     s = cfg["server"]
-    with socket.socket() as sock:
+    # CUDA handles and cuDNN execution plans can be thread-local. Load, warm
+    # and run on the same thread, and drain running work before a restart.
+    with socket.socket() as sock, ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts") as worker:
         try:
             sock.bind((s["host"], s["port"]))
         except OSError as error:
@@ -17,8 +20,8 @@ def main():
         import uvicorn
         from api.inference import Engine
         from api.server import create_app
-        engine = Engine(cfg)
-        app = create_app(engine, cfg)
+        engine = worker.submit(Engine, cfg).result()
+        app = create_app(engine, cfg, worker=worker)
         server = uvicorn.Server(uvicorn.Config(app, host=s["host"], port=s["port"],
                                                 workers=1, log_level=s["log_level"],
                                                 proxy_headers=False, access_log=False))

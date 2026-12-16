@@ -43,7 +43,7 @@ async def parameters(request):
     return params
 
 
-def create_app(engine, config):
+def create_app(engine, config, *, worker=None):
     server = config["server"]
     profiles = Voices(config.get("voices", {}))
     advertise = config.get("compatibility", {}).get("advertise_default_voice", False)
@@ -52,7 +52,7 @@ def create_app(engine, config):
     pending = completed = 0
     app = FastAPI(title="Irodori TTS v5 Small")
 
-    async def serial(job, *args):
+    async def serial(options):
         nonlocal pending
         if pending >= int(server.get("max_queue_size", 16)) + 1:
             raise Problem(429, "Inference queue full")
@@ -77,8 +77,17 @@ def create_app(engine, config):
             if not task.cancelled():
                 task.exception()
 
-        wait = time.perf_counter() - start
-        task = asyncio.create_task(run_in_threadpool(job, *args))
+        submitted = time.perf_counter()
+        wait = submitted - start
+        try:
+            if worker is None:
+                task = asyncio.create_task(run_in_threadpool(generate, options, submitted))
+            else:
+                task = asyncio.get_running_loop().run_in_executor(worker, generate, options, submitted)
+        except BaseException:
+            pending -= 1
+            lock.release()
+            raise
         task.add_done_callback(release)
         return await asyncio.shield(task), wait
 
@@ -105,7 +114,8 @@ def create_app(engine, config):
     async def adapters():
         return {"active_lora_id": None, "active_speaker": None, "loras": {}}
 
-    def generate(options):
+    def generate(options, submitted):
+        entered = time.perf_counter()
         opts, chunks, fmt, speed, legacy = options
         results = []
         for index, text in enumerate(chunks, 1):
@@ -116,7 +126,7 @@ def create_app(engine, config):
                 label = "变速前时长" if speed != 1 else "音频时长"
                 print(f"[非流式] 第 {index}/{len(chunks)} 段  {label} {len(samples)/rate:.3f} 秒", flush=True)
         start = time.perf_counter()
-        audio = np.concatenate([r[0] for r in results])
+        audio = results[0][0] if len(results) == 1 else np.concatenate([r[0] for r in results])
         _, rate, stats = results[-1]
         if legacy and rate != 24000:
             from scipy.signal import resample_poly
@@ -124,12 +134,19 @@ def create_app(engine, config):
             audio = resample_poly(audio, 24000 // divisor, rate // divisor)
             rate = 24000
         data, seconds = encode(audio, rate, fmt, speed)
+        encoded = time.perf_counter()
         stats = dict(stats)
         if len(results) > 1:
-            for key in stats:
-                if key.endswith("_s") and all(isinstance(r[2].get(key), (int, float)) for r in results):
-                    stats[key] = sum(r[2][key] for r in results)
-        stats.update(encoding_s=time.perf_counter() - start, audio_s=seconds,
+            # Timing stages can be absent from some segments. Keep steps and
+            # seed as per-segment settings, but aggregate the work performed.
+            totals = {"graph_hits", "graph_captures", "gpu_steps", "dispatch_ms"}
+            for key in set().union(*(r[2] for r in results)):
+                if key.endswith("_s") or key in totals:
+                    stats[key] = sum(r[2].get(key, 0) for r in results)
+            if "peak_mib" in stats:
+                stats["peak_mib"] = max(r[2]["peak_mib"] for r in results)
+        stats.update(worker_wait_s=entered - submitted, worker_s=encoded - entered,
+                     encoding_s=encoded - start, audio_s=seconds,
                      sample_rate=rate, segments=len(chunks))
         return data, stats
 
@@ -138,7 +155,7 @@ def create_app(engine, config):
 
         async def infer(options):
             nonlocal index
-            (data, stats), _ = await serial(generate, options)
+            (data, stats), _ = await serial(options)
             index += 1
             print(f"[{protocol}] 第 {index} 段  音频时长 {stats['audio_s']:.3f} 秒", flush=True)
             return data, stats
@@ -163,7 +180,7 @@ def create_app(engine, config):
             raise Problem(501, "LoRA unavailable")
         if streaming:
             return await http_stream(request, body, options, stream_inference("HTTP 流式"))
-        (data, stats), wait = await serial(generate, options)
+        (data, stats), wait = await serial(options)
         label = "合并后总时长" if stats["segments"] > 1 else "音频时长"
         print(f"[非流式] {label} {stats['audio_s']:.3f} 秒", flush=True)
         stats["queue_s"] = wait

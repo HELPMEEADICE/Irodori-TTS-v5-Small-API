@@ -2,7 +2,45 @@
 
 本次只修改开发目录，原 dist 压缩包仍是旧版本。当前运行入口为 run-small.bat。配置、权重和推理口径保持标准 Small、主模型 BF16、Codec FP32、40 步、48 kHz WAV，单模型串行。
 
-## 本轮更新 · 复用时间条件和参考条件投影图
+## 最新更新 · HTTP 首次参考延迟和长句
+
+RTX 5080 Laptop GPU，保持 40 步、BF16 主模型、FP32 编解码器和 48 kHz。用本轮开始前的旧版服务和新版服务先后在空闲端口跑同一组 25 条 HTTP 请求，WAV SHA256 全部一致。两个模型同时驻留时，33 秒组曾挤满显存，已排除该轮数据。下表按单服务实测，含 HTTP 传输，排除启动和预热。不同轮次会受硬件负载影响。
+
+| 场景 | 样本数 | 旧版 ms | 新版 ms | 耗时变化 |
+|---|---:|---:|---:|---:|
+| 首次使用声音 A | 1 | 1175 | 729 | −38.0% |
+| 换成声音 B | 1 | 933 | 502 | −46.2% |
+| 双参考 | 1 | 972 | 524 | −46.1% |
+| 16 秒，首次 | 1 | 1088 | 1049 | −3.6% |
+| 16 秒，换种子中位数 | 6 | 1154 | 1027 | −11.0% |
+| 33.24 秒，首次 | 1 | 1953 | 1909 | −2.3% |
+| 33.24 秒，换种子中位数 | 6 | 1960 | 1774 | −9.5% |
+| 17 到 20 秒逐条换时长，中位数 | 4 | 1159 | 1163 | +0.3% |
+| 无参考短句，中位数 | 2 | 298 | 329 | +10.3% |
+
+短句仅两次，不能推断稳定变化。每次换长度仍须重新构图。另跑完整回归，前 12 条串行请求中位数 532 ms，长文 1.518 秒，15 个 WAV 全部与 outputs/benchmark 一致。峰值张量占用 6335 MiB。此前第一轮和第二轮同套串行中位数为 560、526 ms，均与历史 WAV 一致。
+
+### 变慢的原因与处理
+
+- 首次参考、切换和双参考的时长预测由 451、467、455 ms 降至 55、58、49 ms。独立测量 116、121、222 帧参考的说话人编码，同一线程首次约 413–431 ms，复用约 7–14 ms，换线程会重新付出该开销。关闭 cuDNN 改变了说话人状态。现在启动、预热和推理使用同一专用线程，单条 BF16 推理仅给参考和前文编码器的注意力 Q/K/V 补齐至 64 的倍数，屏蔽补齐位置并截回原长。仅处理不超过 256 个编码位置的输入。环境变量 `IRODORI_SDPA_BUCKETS=0` 可关闭这项优化。
+- 新版 25 条串行请求的排队、等待工作线程、音频编码中位数分别为 0.016、0.098、3.29 ms。响应头 X-TTS-Stats 中 `queue_s` 表示等待串行锁，`worker_wait_s` 表示取得锁至线程开始执行，`worker_s` 包括推理和音频编码。并发用户仍需排队。上轮长句的一次 3.499 秒主要耗费在采样和解码，当时没有同步记录显卡状态，无法把该次波动归因于某个硬件因素。
+- 旧版 320 帧以上每次都要捕获两张图。现在显存总量至少 12 GiB、缓存容量至少 2 时，321–1024 帧的完整步图可共用现有 LRU，最多保留两张长句图，每张 KV 上限 128 MiB。冷构图要求驱动空闲至少 4 GiB，若不足且 PyTorch 有足够的闲置预留内存，先尝试释放再复查。命中时无需清缓存。16 秒和 33.24 秒组均在首次后连续命中 6 次，采样中位数分别从 981、1662 ms 降至 855、1469 ms。解码基本持平。
+- 在 CUDA BF16 图模式使用可选的 RMSNorm 后处理与旋转位置编码融合内核，保留原始归约和中间 BF16 舍入。缺少编译依赖或启动校验失败时回退 PyTorch。可在 `config.yaml` 设置 `model.fused_rotary: false`，重启后检查 /healthz 的 info.fused_rotary。另试过融合 DACVAE Snake 激活，实际波形不一致，已撤回。
+
+### 复测本轮
+
+仓库不包含本机 outputs 和 cache 目录。先运行 benchmark.bat 生成参考音频，两个版本使用相同的参考文件。单独启动旧版服务（提交 d7dbdb9），用新版 tests/http_compare.py 加参数 `--output outputs/long-old.json` 生成基线。停止旧版并启动新版服务后，执行以下对照命令。最后三个独立测试可在关闭服务后运行。
+
+```bat
+build_venv\python.exe -B -X utf8 tests\http_compare.py --output outputs/recheck-long.json --compare outputs/long-old.json
+build_venv\python.exe -B -X utf8 tests\graph_refresh.py
+build_venv\python.exe -B -X utf8 tests\step_options.py
+build_venv\python.exe -B -X utf8 tests\test_queue.py
+build_venv\python.exe -B -X utf8 tests\long_graph_cache.py
+build_venv\python.exe -B -X utf8 tests\cuda_attention.py
+```
+
+## 前一轮 · 复用时间条件和参考条件投影图
 
 本机 RTX 5080 Laptop GPU，默认 40 步。新旧引擎在同一进程中同时驻留，逐对交换执行顺序，计时覆盖 Engine.synthesize 到返回 CPU 波形，不含模型加载和 HTTP。34 对原始波形 SHA256 与采样率全部一致。[原始记录](outputs/speed-ab.json)
 

@@ -16,6 +16,7 @@ with holes.
 
 Set ``IRODORI_ATTENTION_BACKEND=sdpa`` to disable the FA3 path at runtime.
 Set ``IRODORI_SDPA_CUDNN=0`` to drop cuDNN from the SDPA priority.
+Set ``IRODORI_SDPA_BUCKETS=0`` to disable inference-only reference length bucketing.
 """
 
 from __future__ import annotations
@@ -203,4 +204,17 @@ def prefix_key_mask_attention(
     # only ever produce such rows with zeroed inputs, so the result stays zero.
     safe_mask = key_mask.clone()
     safe_mask[:, 0] |= ~key_mask.any(dim=1)
+    # cuDNN builds a thread-local attention plan for every distinct length.
+    # Only pad the already projected Q/K/V. Keep the original GEMM, RoPE,
+    # pooling and diffusion shapes, including the placeholder used at warmup.
+    length = q.shape[1]
+    padding = (-length) % 64
+    if (padding and length <= 256 and q.is_cuda and q.dtype == torch.bfloat16
+            and q.shape[0] == 1 and torch.is_inference_mode_enabled()
+            and torch.backends.cuda.cudnn_sdp_enabled()
+            and os.environ.get("IRODORI_SDPA_CUDNN", "").strip() != "0"
+            and os.environ.get("IRODORI_SDPA_BUCKETS", "").strip() != "0"):
+        q, k, v = (F.pad(t, (0, 0, 0, 0, 0, padding)) for t in (q, k, v))
+        safe_mask = F.pad(safe_mask, (0, padding), value=False)
+        return masked_sdpa(q, k, v, safe_mask[:, None, None, :])[:, :length]
     return masked_sdpa(q, k, v, safe_mask[:, None, None, :])
