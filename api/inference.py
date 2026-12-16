@@ -17,6 +17,7 @@ from irodori_tts.velocity_graph import GraphCache
 from irodori_tts.cuda_rotary import enable_rotary
 from irodori_tts.cuda_adaln import enable_adaln
 from irodori_tts.cuda_swiglu import enable_swiglu
+from irodori_tts.cuda_decoder import enable_fused_decoder
 
 # Inherit upstream types/defaults. Do not expose tensor deserialization through HTTP.
 EXCLUDE = {"ref_latent", "ref_latents", "ref_embed", "continuation_latent", "lora_adapter",
@@ -56,6 +57,8 @@ class Engine:
         if self.runtime.is_meanflow:
             raise ValueError("Expected standard Small RF weights")
         self.cache = self.runtime._reference_wavs
+        fused_decoder = (codec.startswith("cuda") and cfg.get("fused_decoder", True)
+                         and enable_fused_decoder(self.runtime.codec.model.decoder))
         self.prefer_fast = device.startswith("cuda") and cfg["performance_cores"]
         self.graphs = None
         fused_rotary = False
@@ -77,7 +80,8 @@ class Engine:
             torch.cuda.synchronize()
         self.info = dict(device=device, dtype=dtype, codec_device=codec, fused_rotary=fused_rotary,
                          fused_adaln=fused_adaln, fused_swiglu=fused_swiglu,
-                         codec_dtype=str(self.runtime.codec.dtype), load_peak_mib=self.memory()["peak_mib"],
+                         fused_decoder=fused_decoder, codec_dtype=str(self.runtime.codec.dtype),
+                         load_peak_mib=self.memory()["peak_mib"],
                          gpu=torch.cuda.get_device_name() if self.cuda else None,
                          sample_rate=self.runtime.codec.sample_rate, load_s=perf_counter()-start)
         if cfg["warmup"]:

@@ -1,5 +1,22 @@
 # Windows 非流式推理优化
 
+## 2026-12-17 · 长句 DACVAE 解码
+
+在 RTX 5080 Laptop GPU 上用 [decoder_compare.py](tests/decoder_compare.py) 交替运行原版和融合版解码器。每个长度使用 10 对不同的随机输入，每对共用同一份潜变量，前两对仅预热。下表为 GPU 同步后的解码耗时中位数，40 对 FP32 输出逐位相同。
+
+| 音频时长 | 原版 | 融合版 | 耗时降低 |
+|---|---:|---:|---:|
+| 1.32 秒 | 14.28 ms | 13.68 ms | 4.2% |
+| 15.88 秒 | 126.29 ms | 114.72 ms | 9.2% |
+| 24.00 秒 | 184.21 ms | 166.60 ms | 9.6% |
+| 34.08 秒 | 298.16 ms | 274.57 ms | 7.9% |
+
+另用下节的 `--auto-long` 脚本与 [5888cd4](https://github.com/HELPMEEADICE/Irodori-TTS-v5-Small-API/commit/5888cd4) 分进程对测。首次参考短句与 24 条自动时长长句的 FP32 波形和 WAV 均逐字节相同。24 条长句的解码均提速，中位数从 232.77 降至 214.49 ms，WAV 编码从 5.63 降至 2.26 ms。两轮 RF 采样中位数分别为 992 和 1028 ms，HTTP 总耗时中位数为 1276 和 1275 ms。显卡频率有波动，端到端耗时未见明显改善。
+
+保留 FP32 卷积形状，把第一层偏置与 Snake 激活合并，第二层偏置与残差加法合并。Snake 最后的乘加按照预热后 TorchScript 的单次舍入执行。启动时逐层对照原版，自检失败自动回退。可用 `model.fused_decoder: false` 关闭，或在 `/healthz` 的 `info.fused_decoder` 查看启用状态。
+
+Windows 上通过兼容性检查的 libsndfile 1.2.2 环境对原速、48 kHz、至少 65536 个采样的单声道 WAV 和 PCM 使用分块转换。用 [audio_pcm.py](tests/audio_pcm.py) 检查边界值、随机浮点位模式和跨块输出。
+
 ## 2026-12-17 · 长句自动时长预测与采样
 
 在 RTX 5080 Laptop GPU 上分别启动 [1bd1007](https://github.com/HELPMEEADICE/Irodori-TTS-v5-Small-API/commit/1bd1007) 和新版 HTTP 服务。先用同一参考音频合成一条短句，再轮换 24 条不同的日文长句，每条 3–6 句，不指定秒数。实际音频 15.64–34.08 秒，均为 40 步、BF16 主模型、FP32 Codec 和 48 kHz WAV。含首次短句的 25 对原始 FP32 波形和 WAV 文件分别按 SHA256 对比，全部一致。

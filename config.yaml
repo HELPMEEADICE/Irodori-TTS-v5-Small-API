@@ -17,6 +17,7 @@ model:
   fused_rotary: true
   fused_adaln: true
   fused_swiglu: true
+  fused_decoder: true
   graph_cache_entries: 4
 inference:
   seed: null
