@@ -1,5 +1,32 @@
 # Windows 非流式推理优化
 
+## 2026-12-17 · 30 秒以上长句
+
+在 RTX 5080 Laptop GPU（16 GiB）上分别启动 [6e946b2](https://github.com/HELPMEEADICE/Irodori-TTS-v5-Small-API/commit/6e946b2) 和新版服务。保留 40 步采样、BF16 主模型、FP32 解码及 48 kHz WAV。先用同一参考音频合成一条短句，再交替变换日文文本和音频长度，最后连续生成 42、48、55、60 秒音频。计时不含启动及首次参考短句，包含每种新形状的校验和收取完整 WAV。
+
+| 场景 | 旧版 RF | 新版 RF | 旧版 HTTP | 新版 HTTP |
+|---|---:|---:|---:|---:|
+| 31–40 秒，18 条均值 | 858.7 ms | 851.3 ms | 1153.9 ms | 1149.0 ms |
+| 42 秒 | 1.133 s | 1.092 s | 1.500 s | 1.464 s |
+| 48 秒 | 1.260 s | 1.327 s | 1.774 s | 1.750 s |
+| 55 秒 | 20.238 s | 1.432 s | 23.918 s | 1.856 s |
+| 60 秒 | 11.449 s | 1.632 s | 17.228 s | 2.109 s |
+
+含首次短句的 23 对原始 FP32 波形及 WAV 的 SHA256 全部一致。31–40 秒组包括 6 条自动时长、8 条指定时长及 4 条固定 35 秒换种子请求。14 条 RF 采样更快，11 条 HTTP 更快。RF 中位数从 856.1 降至 847.1 ms，HTTP 中位数从 1165.9 降至 1153.1 ms。自动时长子组的 HTTP 平均耗时基本持平。测试期间显卡频率变化，未采用早期较慢的旧版预跑数据。
+
+55 和 60 秒各测一次，旧版在连续变长时出现严重卡顿，PyTorch 预留显存最高达到 21154 MiB，新版最高为 14554 MiB。这两条的改善主要来自避免显存压力下的卡顿，不能外推到单独合成一条超长音频的场景。48 秒请求的 RF 耗时包含释放闲置显存的开销。
+
+注意力的 Q、K、V、门控投影和 MLP 的两个输入投影分别使用批量矩阵乘法。原始线性层共用打包后的权重存储。此优化仅用于 CUDA 计算能力 12.0、PyTorch 2.10.0+cu128 的标准 Small BF16 采样图。每个新批量和帧数组合用第一层实际权重及随机输入对比两组投影的 BF16 位模式，校验失败时继续使用原始线性层。`model.long_projections: false` 可关闭，`/healthz` 中的 `info.long_projections` 表示此路径可用，不代表每种形状都通过了校验。
+
+1280 维 AdaLN 归约和调制在同一 CUDA 内核中完成，沿用 `model.fused_adaln`。超过 1024 帧的单次采样图在构建前也检查可用显存，必要时释放 PyTorch 池中的闲置块。长图缓存上限不变。
+
+复测前将旧版的 api 和 irodori_tts 放到 cache/base6e9，并准备 outputs/benchmark/声音 A.wav。旧版在连续超长音频测试中可能耗尽本机显存。
+
+```bat
+build_venv\python.exe -B -u -X utf8 tests\variable_http.py long-base cache/base6e9 --over-30
+build_venv\python.exe -B -u -X utf8 tests\variable_http.py long-new . --over-30 --compare outputs/variable-long-base.json
+```
+
 ## 2026-12-17 · 长句 RF 采样
 
 在 RTX 5080 Laptop GPU 上用 [variable_http.py](tests/variable_http.py) 对比 [da182ac](https://github.com/HELPMEEADICE/Irodori-TTS-v5-Small-API/commit/da182ac) 与本次优化。保持 40 步、BF16 主模型、FP32 解码和 48 kHz WAV。每个服务单独启动并预热，计时含收取完整 WAV。使用 `--auto-long` 连测 24 条不同日文长句，实际音频 15.64–34.08 秒。第一轮先测旧版，第二轮先测新版，每轮都排除首次参考短句。

@@ -19,6 +19,7 @@ from irodori_tts.cuda_adaln import enable_adaln
 from irodori_tts.cuda_swiglu import enable_swiglu
 from irodori_tts.cuda_decoder import enable_fused_decoder
 from irodori_tts.cuda_kv import enable_kv
+from irodori_tts.long_projections import enable_long_projections
 
 # Inherit upstream types/defaults. Do not expose tensor deserialization through HTTP.
 EXCLUDE = {"ref_latent", "ref_latents", "ref_embed", "continuation_latent", "lora_adapter",
@@ -62,13 +63,15 @@ class Engine:
                          and enable_fused_decoder(self.runtime.codec.model.decoder))
         self.prefer_fast = device.startswith("cuda") and cfg["performance_cores"]
         self.graphs = None
-        fused_rotary = fused_kv = False
+        fused_rotary = fused_kv = long_projections = False
         fused_adaln = fused_swiglu = False
         if device.startswith("cuda") and cfg["cuda_graphs"] and dtype == "bfloat16":
             capacity = max(0, min(8, int(cfg["graph_cache_entries"]))) if config["cache"]["enabled"] else 0
             self.graphs = GraphCache(self.runtime.model_device, capacity)
             self.graphs.full_steps = cfg["gpu_steps"]
             self.runtime.model.velocity_graphs = self.graphs
+            if cfg.get("long_projections", True) and self.graphs.full_steps:
+                long_projections = enable_long_projections(self.runtime.model)
             if cfg.get("fused_rotary", True):
                 fused_rotary = enable_rotary(self.runtime.model)
             if cfg.get("fused_kv", True):
@@ -84,7 +87,7 @@ class Engine:
         self.info = dict(device=device, dtype=dtype, codec_device=codec, fused_rotary=fused_rotary,
                          fused_adaln=fused_adaln, fused_swiglu=fused_swiglu,
                          fused_decoder=fused_decoder, fused_kv=fused_kv, codec_dtype=str(self.runtime.codec.dtype),
-                         load_peak_mib=self.memory()["peak_mib"],
+                         long_projections=long_projections, load_peak_mib=self.memory()["peak_mib"],
                          gpu=torch.cuda.get_device_name() if self.cuda else None,
                          sample_rate=self.runtime.codec.sample_rate, load_s=perf_counter()-start)
         if cfg["warmup"]:

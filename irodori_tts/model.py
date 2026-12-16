@@ -124,17 +124,21 @@ class JointAttention(nn.Module):
         ``context_kv`` is ``project_context(conditions)`` when the caller has it."""
         b, n, d = x.shape
         positions, factors, allowed = geometry or self.geometry(conditions, mask)
+        project = getattr(self, "long_projection", None)
+        projected = project(x) if project is not None else None
+        shape = (b, n, self.heads, self.head_dim)
+        q = (self.wq(x) if projected is None else projected[0]).reshape(shape)
         kernel = getattr(self, "rotary_kernel", None)
         if (kernel is not None and torch.is_inference_mode_enabled() and x.is_cuda
                 and x.dtype == torch.bfloat16 and factors[0].ndim == 5):
-            q = normalized_rotary(kernel, self.wq(x).view(b, n, self.heads, self.head_dim),
-                                  self.q_norm, factors)
-            k = normalized_rotary(kernel, self.wk(x).view(b, n, self.heads, self.head_dim),
-                                  self.k_norm, factors)
+            q = normalized_rotary(kernel, q, self.q_norm, factors)
+            k = (self.wk(x) if projected is None else projected[1]).reshape(shape)
+            k = normalized_rotary(kernel, k, self.k_norm, factors)
         else:
-            q = half_rotary(self.q_norm(self.wq(x).reshape(b, n, self.heads, self.head_dim)), positions, factors)
-            k = half_rotary(self.k_norm(self.wk(x).reshape(b, n, self.heads, self.head_dim)), positions, factors)
-        v = self.wv(x).reshape(b, n, self.heads, self.head_dim)
+            q = half_rotary(self.q_norm(q), positions, factors)
+            k = (self.wk(x) if projected is None else projected[1]).reshape(shape)
+            k = half_rotary(self.k_norm(k), positions, factors)
+        v = (self.wv(x) if projected is None else projected[2]).reshape(shape)
         if context_kv is None:
             context_kv = self.project_context(conditions)
         pack = getattr(self, "pack_kv", None)
@@ -153,10 +157,11 @@ class JointAttention(nn.Module):
         )
         y = y.transpose(1, 2).reshape(b, n, d)
         fused_gate = getattr(self, "fused_gate", None)
+        gate = self.gate(x) if projected is None else projected[3]
         if fused_gate is not None and torch.is_inference_mode_enabled():
-            y = fused_gate(self.gate(x), y)
+            y = fused_gate(gate, y)
         else:
-            y = y * torch.sigmoid(self.gate(x))
+            y = y * torch.sigmoid(gate)
         return self.wo(y)
 
 

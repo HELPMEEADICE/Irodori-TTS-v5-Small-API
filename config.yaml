@@ -16,6 +16,7 @@ model:
   gpu_steps: true
   fused_rotary: true
   fused_kv: true
+  long_projections: true
   fused_adaln: true
   fused_swiglu: true
   fused_decoder: true

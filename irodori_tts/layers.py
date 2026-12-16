@@ -93,6 +93,11 @@ class SwiGLU(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         fused = getattr(self, "fused_swiglu", None)
+        project = getattr(self, "long_projection", None)
+        if project is not None and fused is not None:
+            projected = project(x)
+            if projected is not None:
+                return self.w2(fused(*projected))
         if fused is not None and torch.is_inference_mode_enabled():
             return self.w2(fused(self.w1(x), self.w3(x)))
         return self.w2(F.silu(self.w1(x)) * self.w3(x))

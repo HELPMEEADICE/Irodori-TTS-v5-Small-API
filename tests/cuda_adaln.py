@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import torch
 
-from irodori_tts.cuda_adaln import enable_adaln
+from irodori_tts.cuda_adaln import _apply_row, _checked_row_adaln, enable_adaln
 from irodori_tts.cuda_rms import checked_row_rms, row_inverse_rms
 from irodori_tts.cuda_swiglu import enable_swiglu
 from irodori_tts.layers import LowRankAdaLN
@@ -34,13 +34,25 @@ def verify():
         if not enable_adaln(model):
             print("Optional AdaLN kernel unavailable, using PyTorch")
             return
-        for batch, frames in ((1, 1), (3, 33), (3, 400), (2, 831)):
+        row = None
+        for batch, frames in ((1, 1), (3, 33), (3, 400), (2, 831), (1, 852), (3, 1041)):
             x = torch.randn(batch, frames, width, generator=rng, device=device, dtype=dtype)
             mod = torch.randn(3, batch, 1, width, generator=rng, device=device, dtype=dtype)
             shift, scale, gate = mod
             fp = x.float()
             norm = fp * torch.rsqrt((fp * fp).mean(dim=-1, keepdim=True) + layer.eps)
             expected = (norm * scale + shift).bfloat16()
+            if width == 1280 and frames == 33 and reduction is not None:
+                row = _checked_row_adaln(x, shift, scale, layer.eps, expected)
+                print("Single-kernel AdaLN enabled:", row is not None)
+            if row is not None:
+                fused = _apply_row(row, x, shift, scale)
+                assert torch.equal(expected.view(torch.int16), fused.view(torch.int16)), frames
+                # Contiguous slices can still be misaligned for ushort4 loads.
+                offset = torch.empty(x.numel()+1, dtype=dtype, device=device)[1:].view_as(x)
+                offset.copy_(x)
+                fallback, _ = layer(offset, None, mod)
+                assert torch.equal(expected.view(torch.int16), fallback.view(torch.int16)), frames
             actual, actual_gate = layer(x, None, mod)
             assert torch.equal(expected.view(torch.int16), actual.view(torch.int16)), (width, frames)
             assert torch.equal(gate, actual_gate)

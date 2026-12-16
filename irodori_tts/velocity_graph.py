@@ -231,6 +231,15 @@ class GraphCache:
         # independent of schedule values so linear and sway share the same graph.
         if not (self.capacity and 32 <= len(times) <= 64):
             times = None
+        # Single-use graphs above the cache limit also need decoder headroom.
+        # Consecutive growing clips can otherwise exhaust WDDM device memory
+        # with idle buffers from the previous (smaller) convolution shapes.
+        if x.shape[1] > LONG_FRAMES:
+            _long_graph_headroom(x.device)
+        prepare = getattr(model, "prepare_long_projections", None)
+        if prepare is not None and x.shape[1] >= 750:
+            for _, _, _, scales, _, _ in phases:
+                prepare(1 + len(scales), x.shape[1])
         for start, end, name, scales, cond, mask in phases:
             # Different packed branches can coexist until the last step, even
             # with identical shapes. Never let them overwrite one another.

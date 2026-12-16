@@ -141,6 +141,12 @@ if __name__ == "__main__":
         exercise(cache, 650)
         reclaim.assert_called_once()
         assert [g.x.shape[1] for g in cache.entries.values()] == [320, 320, 650, 650]
+        # A single-use 48 s request still releases idle decoder buffers.
+        reclaim.reset_mock()
+        memory.side_effect = [(3 << 30, 16 << 30), (10 << 30, 16 << 30)]
+        exercise(cache, 1200)
+        reclaim.assert_called_once()
+        assert [g.x.shape[1] for g in cache.entries.values()] == [320, 320, 650, 650]
         memory.side_effect = None
         for free, total in [(1, 16), (3, 12)]:
             reclaim.reset_mock()

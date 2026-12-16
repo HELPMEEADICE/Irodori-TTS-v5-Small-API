@@ -12,12 +12,15 @@ import uvicorn
 from api.config import isolate, settings
 
 if len(sys.argv) < 3:
-    sys.exit("Usage: variable_http.py TAG SOURCE_DIRECTORY [--auto-long] [--compare JSON] [engine options]")
+    sys.exit("Usage: variable_http.py TAG SOURCE_DIRECTORY [--auto-long | --over-30] [--compare JSON] [engine options]")
 tag = sys.argv.pop(1)
 source = Path(sys.argv.pop(1)).resolve()
 baseline = None
-auto_long = "--auto-long" in sys.argv
-if auto_long:
+over_30 = "--over-30" in sys.argv
+auto_long = over_30 or "--auto-long" in sys.argv
+if over_30:
+    sys.argv.remove("--over-30")
+elif auto_long:
     sys.argv.remove("--auto-long")
 compare_keys = ("group", "index", "sha", "sample_rate")
 if auto_long:
@@ -60,12 +63,21 @@ with socket.socket() as sock, ThreadPoolExecutor(1) as worker, ThreadPoolExecuto
                 raise RuntimeError("Failed to start local benchmark service")
             time.sleep(.02)
         groups = [("short",[0]*14),("vary",[16,23,18,30,15,24,19,32,21,17,27,20]),("auto",[0]*4),("after",[0]*6)]
-        if auto_long:
+        if over_30:
+            groups = [("first",[0]), ("auto",[0]*6), ("specified",[31,38,33,40,32,36,34,35]),
+                      ("repeat",[35]*4), ("extended",[42,48,55,60])]
+        elif auto_long:
             groups = [("first",[0]), ("auto",[0]*24)]
         for group, lengths in groups:
             for i,seconds in enumerate(lengths):
                 p=dict(text="こんにちは！", seed=42+i)
-                if auto_long:
+                if over_30:
+                    j = 1 if group == "repeat" else i % len(phrases)
+                    text = phrases[0] if group == "first" else "".join(phrases[j:]+phrases[:j])
+                    p.update(text=text, reference_audio=[str(Path("outputs/benchmark/声音 A.wav").resolve())])
+                    if seconds:
+                        p["seconds"] = seconds
+                elif auto_long:
                     # Each rotation occurs with each of the four sentence counts.
                     offset = (i + i//6) % 4
                     seq = phrases[i%6:] + phrases[:i%6]
@@ -83,6 +95,8 @@ with socket.socket() as sock, ThreadPoolExecutor(1) as worker, ThreadPoolExecuto
                 if auto_long:
                     assert len(raw) == 1
                     row["raw_sha"] = hashlib.sha256(raw.pop().tobytes()).hexdigest()
+                    if over_30 and group != "first":
+                        assert row["audio_s"] > 30, row["audio_s"]
                 if baseline is not None:
                     for key in compare_keys:
                         assert row[key] == baseline[len(rows)][key], (group, i, key)

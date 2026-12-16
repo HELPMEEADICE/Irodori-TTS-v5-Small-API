@@ -8,7 +8,17 @@ import torch
 # On 1280-wide contiguous FP32 rows with >=32 rows, Reduce.cuh assigns a
 # warp per row and four accumulators per lane. Keep the same addition tree
 # and separate square rounding without writing out the full FP32 tensor.
-_ROW_RMS = r"""
+ROW_REDUCTION = r"""
+__device__ __forceinline__ float row_reduce(float *acc) {
+    float sum = __fadd_rn(__fadd_rn(__fadd_rn(acc[0], acc[1]), acc[2]), acc[3]);
+    #pragma unroll
+    for (int delta = 16; delta; delta >>= 1)
+        sum = __fadd_rn(sum, __shfl_down_sync(0xffffffff, sum, delta));
+    return rsqrtf(__fadd_rn(__fmul_rn(sum, 1.0f / 1280.0f), EPSILON));
+}
+"""
+
+_ROW_RMS = ROW_REDUCTION + r"""
 extern "C" __global__ void row_rms(const unsigned short *x, float *inv, int rows) {
     int row = blockIdx.x * 4 + threadIdx.y;
     if (row >= rows) return;
@@ -23,12 +33,9 @@ extern "C" __global__ void row_rms(const unsigned short *x, float *inv, int rows
             acc[k] = __fadd_rn(acc[k], __fmul_rn(a, a));
         }
     }
-    float sum = __fadd_rn(__fadd_rn(__fadd_rn(acc[0], acc[1]), acc[2]), acc[3]);
-    #pragma unroll
-    for (int delta = 16; delta; delta >>= 1)
-        sum = __fadd_rn(sum, __shfl_down_sync(0xffffffff, sum, delta));
+    float inverse = row_reduce(acc);
     if (lane == 0)
-        inv[row] = rsqrtf(__fadd_rn(__fmul_rn(sum, 1.0f / 1280.0f), EPSILON));
+        inv[row] = inverse;
 }
 """
 
