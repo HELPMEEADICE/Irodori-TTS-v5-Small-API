@@ -38,6 +38,36 @@ def exercise(cache, length, kv_mib=1):
     assert y.eq(12).all()
 
 
+def check_late_capture_failure():
+    """The first replay may already be queued when the second capture fails."""
+    events = []
+
+    class FailingGraph(StubGraph):
+        def __init__(self, *args, **kwargs):
+            events.append("capture")
+            if len(events) > 1:
+                raise RuntimeError("simulated capture failure")
+            super().__init__(*args, **kwargs)
+
+        def run(self, *args):
+            events.append("run")
+            return super().run(*args)
+
+    cache = vg.GraphCache("cuda", 4)
+    cache.warmed = True
+    x = torch.ones(1, 400, 1)
+    cond = Context(x)
+    model = SimpleNamespace(project_context=lambda c: [(c.text,)])
+    phases = [(0, 6, "a", (), cond, None), (6, 12, "b", (), cond, None)]
+    with (patch.object(vg, "StepGraph", FailingGraph), patch.object(vg, "wait_for_stream") as wait,
+          patch.object(vg.logging, "warning") as warning):
+        assert cache.run_steps(model, x, torch.zeros(12, 2), phases, tuple(range(12))) is None
+        warning.assert_called_once()
+        wait.assert_called_once_with(x.device)
+    assert events == ["capture", "run", "capture"]
+    assert x.eq(1).all() and not cache.entries and not cache.full_steps and not cache.gpu_steps
+
+
 def check_projections():
     """Host tensors and fake captures verify ownership and refresh across length changes."""
     cache = vg.GraphCache("cuda", 4)
@@ -83,6 +113,7 @@ if __name__ == "__main__":
         props.return_value.total_memory = 16 << 30
         memory.return_value = (8 << 30, 16 << 30)
         check_projections()
+        check_late_capture_failure()
         memory.reset_mock()
         memory.return_value = (8 << 30, 16 << 30)
         cache = vg.GraphCache("cuda", 4)

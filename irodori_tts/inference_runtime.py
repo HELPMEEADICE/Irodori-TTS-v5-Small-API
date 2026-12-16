@@ -199,6 +199,8 @@ class InferenceRuntime:
         self._encoders_warmed = False
         self._last_text = None
         self._last_speaker = None
+        predictor = model.duration_predictor
+        self._duration_markup = predictor.markup_ids() if predictor is not None else frozenset()
 
     # ------------------------------------------------------------------------ loading
 
@@ -850,7 +852,16 @@ class InferenceRuntime:
         else:
             # Both passes use identical text, reference and caption inputs in this case.
             plan.encoded_conditions = self._encode_for_sampling(plan, duration_batch)
-            log_frames = self.model.duration_log_frames(plan.encoded_conditions, new_text_ids)
+            # encode_strict emits a nonempty, unpadded row for a single candidate.
+            # Use the CPU IDs before any GPU mask scans or per-scope synchronizations.
+            plain_row = (
+                bool(self._duration_markup) and plan.text_token_key is not None
+                and "text_drop" not in duration_batch
+                and self._duration_markup.isdisjoint(plan.text_token_key)
+            )
+            log_frames = self.model.duration_log_frames(
+                plan.encoded_conditions, new_text_ids, plain_row=plain_row
+            )
         predicted_frames = torch.expm1(log_frames).float().mean().item()
         min_frames = max(1, math.ceil(plan.min_seconds * self.codec.sample_rate / hop_length))
         max_frames = math.inf if max_samples is None else max(1, max_samples // hop_length)

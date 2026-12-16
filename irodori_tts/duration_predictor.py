@@ -201,6 +201,14 @@ class DurationPredictor(nn.Module):
         self.bracket_codes.copy_(codes.to(device=self.bracket_codes.device, dtype=torch.int8))
         self._bracket_codes_checked = False
 
+    def markup_ids(self) -> frozenset[int]:
+        """Token IDs that can affect the duration layout in this checkpoint."""
+        brackets = self.bracket_codes.cpu().nonzero().flatten().tolist()
+        if not brackets:
+            # Let token_layout report an uninitialized table on first use.
+            return frozenset()
+        return frozenset(brackets + self.scope_open_ids.tolist() + self.scope_close_ids.tolist())
+
     def token_layout(self, text_ids: torch.Tensor, text_mask: torch.Tensor) -> DurationTokenLayout:
         """Layout of the valid text tokens (row-major)."""
         if text_ids.shape != text_mask.shape:
@@ -291,6 +299,7 @@ class DurationPredictor(nn.Module):
         has_speaker: torch.Tensor,
         voice_vec: torch.Tensor,
         style_vec: torch.Tensor,
+        plain_row: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Frames of each row (B,) and of each valid token (T,), row-major, with the
         (B, S) mask that says which tokens those are."""
@@ -298,7 +307,8 @@ class DurationPredictor(nn.Module):
             raise ValueError(
                 f"text_state must have shape (B, S, {self.text_dim}), got {tuple(text_state.shape)}"
             )
-        text_state, text_mask = _ensure_nonempty_rows(text_state, text_mask)
+        if not plain_row:
+            text_state, text_mask = _ensure_nonempty_rows(text_state, text_mask)
         has_speaker = has_speaker.to(device=text_state.device, dtype=torch.bool)
         if has_speaker.ndim != 1 or has_speaker.shape[0] != text_state.shape[0]:
             raise ValueError(f"has_speaker must have shape (B,), got {tuple(has_speaker.shape)}")
@@ -313,6 +323,15 @@ class DurationPredictor(nn.Module):
         for block in self.token_blocks:
             h = block(h, speaker_vec, voice_vec, style_vec)
         batch_size, seq_len = text_mask.shape
+        if plain_row:
+            # Single, nonempty, unpadded transcript with no scope or bracket tokens.
+            # Preserve the flat projection and index_add_ reduction of sum_token_frames.
+            # A different reduction can change the rounded target frame count.
+            logits = self.token_out_proj(self.token_out_norm(h[0])).squeeze(-1)
+            frames = F.softplus(logits.float())
+            rows = torch.zeros(seq_len, device=h.device, dtype=torch.long)
+            total = frames.new_zeros(2).index_add_(0, rows, frames)
+            return total[:1], frames, text_mask
         layout = self.token_layout(text_ids, text_mask)
         rows = torch.arange(batch_size, device=h.device)[:, None].expand(batch_size, seq_len)[
             text_mask
@@ -330,6 +349,7 @@ class DurationPredictor(nn.Module):
         has_speaker: torch.Tensor,
         voice_vec: torch.Tensor,
         style_vec: torch.Tensor,
+        plain_row: bool = False,
     ) -> torch.Tensor:
         """Return ``log1p(frames)`` per row, shape (B,).
 
@@ -347,6 +367,7 @@ class DurationPredictor(nn.Module):
             has_speaker=has_speaker,
             voice_vec=voice_vec,
             style_vec=style_vec,
+            plain_row=plain_row,
         )
         return torch.log1p(total.clamp_min(0.0))
 

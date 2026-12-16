@@ -12,10 +12,16 @@ import uvicorn
 from api.config import isolate, settings
 
 if len(sys.argv) < 3:
-    sys.exit("Usage: variable_http.py TAG SOURCE_DIRECTORY [--compare JSON] [engine options]")
+    sys.exit("Usage: variable_http.py TAG SOURCE_DIRECTORY [--auto-long] [--compare JSON] [engine options]")
 tag = sys.argv.pop(1)
 source = Path(sys.argv.pop(1)).resolve()
 baseline = None
+auto_long = "--auto-long" in sys.argv
+if auto_long:
+    sys.argv.remove("--auto-long")
+compare_keys = ("group", "index", "sha", "sample_rate")
+if auto_long:
+    compare_keys += ("raw_sha", "audio_s", "steps")
 if "--compare" in sys.argv:
     index = sys.argv.index("--compare")
     baseline = json.loads(Path(sys.argv[index+1]).read_text("utf8"))
@@ -35,6 +41,15 @@ with socket.socket() as sock, ThreadPoolExecutor(1) as worker, ThreadPoolExecuto
     client.trust_env=False
     sock.bind(("127.0.0.1",0))
     engine=worker.submit(Engine,cfg).result()
+    if auto_long:
+        # Keep the last mono output alive until after HTTP timing, then hash it.
+        synthesize = engine.synthesize
+        raw = []
+        def capture(*args, **kwargs):
+            result = synthesize(*args, **kwargs)
+            raw.append(result[0])
+            return result
+        engine.synthesize = capture
     url=f"http://127.0.0.1:{sock.getsockname()[1]}/v1/irodori/synthesize"
     server=uvicorn.Server(uvicorn.Config(create_app(engine,cfg,worker=worker),access_log=False))
     task=pool.submit(server.run,sockets=[sock])
@@ -44,10 +59,19 @@ with socket.socket() as sock, ThreadPoolExecutor(1) as worker, ThreadPoolExecuto
             if task.done() or time.monotonic() > deadline:
                 raise RuntimeError("Failed to start local benchmark service")
             time.sleep(.02)
-        for group, lengths in [("short",[0]*14),("vary",[16,23,18,30,15,24,19,32,21,17,27,20]),("auto",[0]*4),("after",[0]*6)]:
+        groups = [("short",[0]*14),("vary",[16,23,18,30,15,24,19,32,21,17,27,20]),("auto",[0]*4),("after",[0]*6)]
+        if auto_long:
+            groups = [("first",[0]), ("auto",[0]*24)]
+        for group, lengths in groups:
             for i,seconds in enumerate(lengths):
                 p=dict(text="こんにちは！", seed=42+i)
-                if group in ("vary","auto"):
+                if auto_long:
+                    # Each rotation occurs with each of the four sentence counts.
+                    offset = (i + i//6) % 4
+                    seq = phrases[i%6:] + phrases[:i%6]
+                    p.update(text="".join(seq[:3+offset]) if group == "auto" else phrases[0],
+                             reference_audio=[str(Path("outputs/benchmark/声音 A.wav").resolve())])
+                elif group in ("vary","auto"):
                     seq=phrases[i%6:]+phrases[:i%6]
                     p.update(text="".join(seq[:(3+i if not seconds else round(seconds/5))]),reference_audio=[str(Path("outputs/benchmark/声音 A.wav").resolve())])
                     if seconds:p["seconds"]=seconds
@@ -56,8 +80,11 @@ with socket.socket() as sock, ThreadPoolExecutor(1) as worker, ThreadPoolExecuto
                 wall=time.perf_counter()-start
                 if not r.ok: raise RuntimeError(r.text)
                 row=dict(group=group,index=i,wall=wall,sha=hashlib.sha256(r.content).hexdigest(),**json.loads(r.headers["x-tts-stats"]))
+                if auto_long:
+                    assert len(raw) == 1
+                    row["raw_sha"] = hashlib.sha256(raw.pop().tobytes()).hexdigest()
                 if baseline is not None:
-                    for key in ("group", "index", "sha", "sample_rate"):
+                    for key in compare_keys:
                         assert row[key] == baseline[len(rows)][key], (group, i, key)
                 rows.append(row)
                 print(group,i,round(wall,3),row["audio_s"],row["graph_hits"],row["reserved_mib"],flush=True)

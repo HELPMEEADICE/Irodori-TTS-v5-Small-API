@@ -148,7 +148,12 @@ class JointAttention(nn.Module):
             torch.cat(values, 1).transpose(1, 2),
             attn_mask=allowed,
         )
-        y = y.transpose(1, 2).reshape(b, n, d) * torch.sigmoid(self.gate(x))
+        y = y.transpose(1, 2).reshape(b, n, d)
+        fused_gate = getattr(self, "fused_gate", None)
+        if fused_gate is not None and torch.is_inference_mode_enabled():
+            y = fused_gate(self.gate(x), y)
+        else:
+            y = y * torch.sigmoid(self.gate(x))
         return self.wo(y)
 
 
@@ -186,6 +191,11 @@ class DiffusionBlock(nn.Module):
         attn_mod, mlp_mod = (None, None) if modulation is None else modulation
         h, attention_gate = self.attention_adaln(x, cond_embed, attn_mod)
         attention = self.attention(h, conditions, self_mask, context_kv, geometry)
+        residual = getattr(self, "fused_residual", None)
+        if residual is not None and not self.dropout.training and torch.is_inference_mode_enabled():
+            x = residual(x, attention_gate, attention)
+            h, mlp_gate = self.mlp_adaln(x, cond_embed, mlp_mod)
+            return residual(x, mlp_gate, self.mlp(h))
         x = x + self.dropout(attention_gate * attention)
 
         h, mlp_gate = self.mlp_adaln(x, cond_embed, mlp_mod)
@@ -732,7 +742,9 @@ class TextToLatentRFDiT(nn.Module):
         x = x.to(dtype=x_t.dtype)
         return x * latent_mask[:, :, None]
 
-    def duration_log_frames(self, conditions: Conditions, text_ids: torch.Tensor) -> torch.Tensor:
+    def duration_log_frames(
+        self, conditions: Conditions, text_ids: torch.Tensor, *, plain_row: bool = False
+    ) -> torch.Tensor:
         """Duration Predictor output for encoded conditions: ``log1p(frames)`` per row,
         (B,) float32. ``text_ids`` (B, S) are the token IDs behind ``conditions.text``.
         The preceding audio is not used."""
@@ -747,6 +759,7 @@ class TextToLatentRFDiT(nn.Module):
             has_speaker=conditions.speaker_mask.any(1),
             voice_vec=masked_mean(conditions.voice, conditions.voice_mask).detach(),
             style_vec=masked_mean(conditions.style, conditions.style_mask).detach(),
+            plain_row=plain_row,
         )
         return prediction.float()
 

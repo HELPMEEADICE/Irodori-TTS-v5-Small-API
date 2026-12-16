@@ -1,5 +1,26 @@
 # Windows 非流式推理优化
 
+## 2026-12-17 · 长句自动时长预测与采样
+
+在 RTX 5080 Laptop GPU 上分别启动 [1bd1007](https://github.com/HELPMEEADICE/Irodori-TTS-v5-Small-API/commit/1bd1007) 和新版 HTTP 服务。先用同一参考音频合成一条短句，再轮换 24 条不同的日文长句，每条 3–6 句，不指定秒数。实际音频 15.64–34.08 秒，均为 40 步、BF16 主模型、FP32 Codec 和 48 kHz WAV。含首次短句的 25 对原始 FP32 波形和 WAV 文件分别按 SHA256 对比，全部一致。
+
+| 24 条长句的中位数 | 旧版 | 新版 | 耗时降低 |
+|---|---:|---:|---:|
+| HTTP 请求到收完 WAV | 905.9 ms | 875.2 ms | 3.4% |
+| 时长预测（含条件编码） | 30.9 ms | 24.1 ms | 22.2% |
+| RF 采样 | 659.8 ms | 637.8 ms | 3.3% |
+
+这轮 24 条长句均未命中完整采样图，逐条 HTTP 耗时均下降。解码中位数从 196.8 ms 到 197.8 ms。不同进程的计时会受显卡频率和负载影响。
+
+普通单条文本通过 CPU 上的 token 判断是否需要解析标记。带作用域或方括号标记的文本继续走完整时长预测流程。采样时提前提交已就绪的 CUDA 图，并融合门控残差和注意力门控。对 64 和 128 维注意力头，按原始 FP32 求和顺序计算均方值，启动自检不一致时回退。这些内核分别沿用 `fused_adaln`、`fused_swiglu` 和 `fused_rotary` 开关。
+
+复测前将旧版的 api 和 irodori_tts 目录放入 cache/base1bd，准备 outputs/benchmark/声音 A.wav，然后依次执行
+
+```bat
+build_venv\python.exe -B -u -X utf8 tests\variable_http.py auto-old cache/base1bd --auto-long
+build_venv\python.exe -B -u -X utf8 tests\variable_http.py auto-new . --auto-long --compare outputs/variable-auto-old.json
+```
+
 ## 2026-12-17 · 复用文本、参考音频编码和采样位置
 
 在 RTX 5080 Laptop GPU 上用 [speed_compare.py](tests/speed_compare.py) 交替调用 [393c58c](https://github.com/HELPMEEADICE/Irodori-TTS-v5-Small-API/commit/393c58c) 和新版引擎，34 对原始 FP32 波形的 SHA256 和采样率全部一致。下表为 40 步、BF16 主模型、FP32 Codec、48 kHz 的引擎耗时中位数，不含 HTTP 和 WAV 封装。另测了首次参考、切换音色和两种 23 步调度。

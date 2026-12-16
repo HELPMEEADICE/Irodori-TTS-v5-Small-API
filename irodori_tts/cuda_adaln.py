@@ -36,6 +36,42 @@ def _apply(kernel, x, inv, shift, scale):
     return out
 
 
+# Round the gated branch before summing with the skip connection. A single
+# fused multiply-add changes the states passed to the next diffusion block.
+_RESIDUAL = r"""
+__device__ float fp(unsigned short a) { return __uint_as_float((unsigned)a << 16); }
+__device__ unsigned short bf(float x) {
+    unsigned short result;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(result) : "f"(x));
+    return result;
+}
+extern "C" __global__ void residual(
+    const unsigned short *x, const unsigned short *gate, const unsigned short *branch,
+    unsigned short *out, int width) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= width) return;
+    int row = blockIdx.z * gridDim.y + blockIdx.y;
+    int i = row * width + col;
+    int j = blockIdx.z * width + col;
+    unsigned short product = bf(__fmul_rn(fp(gate[j]), fp(branch[i])));
+    out[i] = bf(__fadd_rn(fp(x[i]), fp(product)));
+}
+"""
+
+
+def _residual(kernel, device, x, gate, branch):
+    if (x.ndim != 3 or not 0 < x.numel() < 2**31 or max(x.shape[:2]) > 65535
+            or branch.shape != x.shape or gate.shape != (x.shape[0], 1, x.shape[2])
+            or any(t.device != device or t.dtype != torch.bfloat16 or not t.is_contiguous()
+                   for t in (x, gate, branch))):
+        return x + gate * branch
+    batch, frames, width = x.shape
+    out = torch.empty_like(x)
+    kernel(grid=((width + 255) // 256, frames, batch), block=(256, 1, 1),
+           args=[x, gate, branch, out, width], stream=torch.cuda.current_stream(device))
+    return out
+
+
 @torch.inference_mode()
 def enable_adaln(model):
     """Compile and check on the model device before any graph capture."""
@@ -60,6 +96,15 @@ def enable_adaln(model):
             actual = _apply(kernel, x.bfloat16(), inverse_rms(x.bfloat16(), layer.eps), shift, scale)
             if not torch.equal(actual.view(torch.int16), expected.view(torch.int16)):
                 raise ValueError("BF16 output mismatch")
+            residual_kernel = torch.cuda._compile_kernel(_RESIDUAL, "residual")
+
+            def residual(x, gate, branch):
+                return _residual(residual_kernel, device, x, gate, branch)
+
+            expected = x.bfloat16() + shift * actual
+            result = residual(x.bfloat16(), shift, actual)
+            if not torch.equal(result.view(torch.int16), expected.view(torch.int16)):
+                raise ValueError("BF16 gated residual mismatch")
     except torch.cuda.OutOfMemoryError:
         raise
     except Exception as exc:
@@ -78,6 +123,7 @@ def enable_adaln(model):
         return (x * inv * scale + shift).bfloat16()
 
     for block in model.blocks:
+        block.fused_residual = residual
         block.attention_adaln.fused_adaln = apply
         block.mlp_adaln.fused_adaln = apply
     return True

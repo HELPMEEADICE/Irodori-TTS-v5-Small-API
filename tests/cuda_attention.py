@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import torch
 from irodori_tts.attention import prefix_key_mask_attention
-from irodori_tts.cuda_rotary import enable_rotary, normalized_rotary
+from irodori_tts.cuda_rotary import _mean_square, enable_rotary, normalized_rotary
 from irodori_tts.layers import RMSNorm, half_rotary, rotary_factors
 
 
@@ -34,6 +34,14 @@ def verify():
         if not enable_rotary(model):
             print("Optional kernel unavailable, using PyTorch")
             return
+        if norm.mean_square_kernel is not None:
+            width, kernel = norm.mean_square_kernel
+            for rows in (32, 33, 8191, 65536):
+                data = torch.randn(rows, width, device=device, dtype=dtype)
+                expected = data.float().square().mean(-1, keepdim=True)
+                actual = _mean_square(kernel, data)
+                assert torch.equal(expected.view(torch.int32), actual.view(torch.int32)), (rows, width)
+            print("Mean square PASS", width)
         for batch, length in ((1, 1), (3, 106), (2, 400), (3, 831)):
             x = torch.randn(batch, length, heads, dim, device=device, dtype=dtype)
             pos = torch.arange(length, device=device)[None] + torch.arange(batch, device=device)[:, None]

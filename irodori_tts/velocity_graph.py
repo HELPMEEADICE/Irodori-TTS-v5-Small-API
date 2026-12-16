@@ -209,9 +209,15 @@ class GraphCache:
         self.prepare_ms = 0.0
 
     def run_steps(self, model, x, schedule, phases, times):
-        """Prepare all segments before advancing x so a capture failure can fall back."""
+        """Launch each segment while preparing the next one on the host.
+
+        StepGraph.run copies x into its own storage before advancing. Even if
+        a later capture fails, the caller can restart from the original noise.
+        Keep every submitted graph alive until its last queued use has finished.
+        """
         preparing = time.perf_counter()
-        ready = []
+        dispatch = 0.0
+        steps = 0
         prepared = {}
         reusable = self.capacity and x.shape[1] <= self.step_frame_limit
         check_memory = reusable and x.shape[1] > SHORT_FRAMES
@@ -228,10 +234,13 @@ class GraphCache:
             key = ("step", projection_key, scales, x.shape, schedule.shape, times)
             # A guidance interval may use the same branch before and after
             # the guided segment. Its input conditions are identical here.
-            if key in prepared:
-                ready.append((start, end, prepared[key]))
-                continue
-            graph = self.entries.get(key)
+            graph = prepared.get(key)
+            if graph is None:
+                graph = self.entries.get(key)
+                if graph is not None:
+                    self.entries.move_to_end(key)
+                    graph.refresh(cond, mask)
+                    self.hits += 1
             if graph is None:
                 if check_memory:
                     # Check only on a cold long request, never on a full hit.
@@ -255,24 +264,22 @@ class GraphCache:
                     raise
                 except RuntimeError as exc:
                     logging.warning("Step capture unavailable, using velocity path: %s", exc)
+                    if steps:
+                        wait_for_stream(x.device)
                     self.full_steps = False
                     self.clear()
                     return None
                 self.captures += 1
                 if reusable:
                     self.remember(key, graph, x, graph.kv)
-            else:
-                self.entries.move_to_end(key)
-                graph.refresh(cond, mask)
-                self.hits += 1
             prepared[key] = graph
-            ready.append((start, end, graph))
-        begin = time.perf_counter()
-        self.prepare_ms = (begin-preparing)*1000
-        for start, end, graph in ready:
+            begin = time.perf_counter()
             x = graph.run(x, schedule, start, end)
-            self.gpu_steps += end-start
-        self.dispatch_ms = (time.perf_counter()-begin)*1000
+            steps += end - start
+            dispatch += time.perf_counter() - begin
+        self.gpu_steps += steps
+        self.prepare_ms = (time.perf_counter() - preparing - dispatch) * 1000
+        self.dispatch_ms = dispatch * 1000
         # The runtime next synchronizes for sampling statistics. Block on the
         # queued work here instead of spinning on a CPU core until it finishes.
         wait_for_stream(x.device)

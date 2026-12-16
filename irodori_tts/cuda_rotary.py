@@ -3,6 +3,51 @@ import logging
 import torch
 from .cuda_rms import inverse_rms
 
+# Match the contiguous FP32 mean's lane assignment and reduction tree. For
+# 64 columns PyTorch reads strided pairs, for 128 it reads aligned groups of 4.
+_MEAN = r"""
+extern "C" __global__ void mean_square(const unsigned short *x, float *out, int rows) {
+    int row = blockIdx.x * 8 + threadIdx.y, lane = threadIdx.x;
+    if (row >= rows) return;
+    float sum = 0.f;
+    #pragma unroll
+    for (int j = 0; j < WIDTH / 32; ++j) {
+        int col = WIDTH == 64 ? lane + j * 32 : lane * 4 + j;
+        float a = __uint_as_float((unsigned)x[row * WIDTH + col] << 16);
+        sum = __fadd_rn(sum, __fmul_rn(a, a));
+    }
+    #pragma unroll
+    for (int delta = 16; delta; delta >>= 1)
+        sum = __fadd_rn(sum, __shfl_down_sync(0xffffffff, sum, delta));
+    if (lane == 0) out[row] = sum / WIDTH;
+}
+"""
+
+
+def _mean_square(kernel, x):
+    out = x.new_empty((*x.shape[:-1], 1), dtype=torch.float32)
+    rows = out.numel()
+    kernel(grid=((rows + 7)//8, 1, 1), block=(32, 8, 1), args=[x, out, rows],
+           stream=torch.cuda.current_stream(x.device))
+    return out
+
+
+def _checked_mean(device, width):
+    if width not in (64, 128):
+        return None
+    try:
+        kernel = torch.cuda._compile_kernel(_MEAN.replace("WIDTH", str(width)), "mean_square")
+        rng = torch.Generator(device=device).manual_seed(17)
+        x = torch.randn((4097, width), device=device, generator=rng, dtype=torch.bfloat16)
+        if torch.equal(_mean_square(kernel, x), x.float().square().mean(-1, keepdim=True)):
+            return kernel
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except Exception as exc:
+        logging.warning("Optional CUDA mean square unavailable: %s", exc)
+    return None
+
+
 # Preserve the PyTorch reduction and round the normalized Q/K to BF16 *before*
 # rotating. A contracted multiply/add here changes seeded speech.
 _SOURCE = r"""
@@ -48,7 +93,11 @@ def normalized_rotary(kernel, x, norm, factors):
                    or t.device != x.device for t in factors)):
         from .layers import half_rotary
         return half_rotary(norm(x), None, factors)
-    inv = inverse_rms(x, norm.eps)
+    mean = getattr(norm, "mean_square_kernel", None)
+    if mean is not None and x.shape[-1] == mean[0] and x.numel() // x.shape[-1] >= 32:
+        inv = torch.rsqrt(_mean_square(mean[1], x) + norm.eps)
+    else:
+        inv = inverse_rms(x, norm.eps)
     out = torch.empty_like(x)
     pairs = x.numel() // 2
     if pairs:
@@ -71,6 +120,7 @@ def enable_rotary(model):
     try:
         with torch.cuda.device(device):
             kernel = torch.cuda._compile_kernel(_SOURCE, "norm_rope")
+            mean = _checked_mean(device, first.head_dim)
             pos = torch.arange(101, device=device).expand(3, -1)
             factors = rotary_factors(first.head_dim, pos, paired=True)
             x = torch.linspace(-4, 4, pos.numel()*first.dim, device=device).view(
@@ -85,4 +135,7 @@ def enable_rotary(model):
         return False
     for block in model.blocks:
         block.attention.rotary_kernel = kernel
+        for norm in (block.attention.q_norm, getattr(block.attention, "k_norm", None)):
+            if norm is not None and block.attention.head_dim == first.head_dim:
+                norm.mean_square_kernel = (first.head_dim, mean) if mean is not None else None
     return True
