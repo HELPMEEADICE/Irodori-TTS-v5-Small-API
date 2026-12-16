@@ -30,23 +30,38 @@ def _long_graph_headroom(device):
     return free >= minimum
 
 
+def _clone_conditions(cond):
+    return replace(cond, **{f.name: getattr(cond, f.name).clone() for f in fields(cond)})
+
+
+class _Projection:
+    """Static inputs and projected KV shared across target lengths on a serial runtime."""
+    def __init__(self, stream, model, cond):
+        self.cond = _clone_conditions(cond)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(stream):
+            self.graph.capture_begin(capture_error_mode="thread_local")
+            try:
+                self.kv = model.project_context(self.cond)
+            finally:
+                self.graph.capture_end()
+        self.graph.replay()
+
+    def refresh(self, cond):
+        for f in fields(cond):
+            getattr(self.cond, f.name).copy_(getattr(cond, f.name))
+        self.graph.replay()
+
+
 class VelocityGraph:
-    def __init__(self, stream, model, x, tau, cond, mask, kv, *, single_use=False):
+    def __init__(self, stream, model, x, tau, cond, mask, kv, *, single_use=False, projection=None):
         self.x = torch.empty_like(x)
         self.t = torch.empty_like(tau)
         self.mask = mask.clone()
-        self.cond = replace(cond, **{f.name: getattr(cond, f.name).clone() for f in fields(cond)})
-        if kv is None:
-            # For reusable step graphs, write projected context straight into
-            # the buffers read by the step. Projection runs once per request.
-            self.projection = torch.cuda.CUDAGraph()
-            with torch.cuda.stream(stream):
-                self.projection.capture_begin(capture_error_mode="thread_local")
-                try:
-                    self.kv = model.project_context(self.cond)
-                finally:
-                    self.projection.capture_end()
-            self.projection.replay()
+        self.projection = projection
+        self.cond = projection.cond if projection is not None else _clone_conditions(cond)
+        if projection is not None:
+            self.kv = projection.kv
         elif single_use:
             # This step graph cannot outlive the request. Keep the original
             # projections alive directly, without allocating a second KV set.
@@ -67,11 +82,11 @@ class VelocityGraph:
 
     def refresh(self, cond, mask, kv=None):
         self.mask.copy_(mask)
+        if self.projection is not None:
+            self.projection.refresh(cond)
+            return
         for f in fields(cond):
             getattr(self.cond, f.name).copy_(getattr(cond, f.name))
-        if kv is None:
-            self.projection.replay()
-            return
         for target, source in zip(self.kv, kv, strict=True):
             for dst, src in zip(target, source, strict=True):
                 dst.copy_(src)
@@ -103,7 +118,7 @@ def _modulation_table(stream, model, x, schedule, count):
 
 class StepGraph(VelocityGraph):
     """One complete Euler step. The step index and latent state stay on the GPU."""
-    def __init__(self, stream, model, x, schedule, cond, mask, kv, scales, times):
+    def __init__(self, stream, model, x, schedule, cond, mask, kv, scales, times, projection_key):
         self.scales = scales
         count = len(scales) + 1
         tables = model.velocity_graphs.tables
@@ -113,7 +128,17 @@ class StepGraph(VelocityGraph):
             self.table = _modulation_table(stream, model, x, schedule, count)
             tables[key] = self.table
         self.index = torch.zeros(1, dtype=torch.long, device=x.device)
-        super().__init__(stream, model, x, schedule, cond, mask, kv, single_use=kv is not None)
+        projection = None
+        if kv is None:
+            projections = model.velocity_graphs.projections
+            projection = projections.get(projection_key)
+            if projection is None:
+                projection = _Projection(stream, model, cond)
+                projections[projection_key] = projection
+            else:
+                projection.refresh(cond)
+        super().__init__(stream, model, x, schedule, cond, mask, kv,
+                         single_use=kv is not None, projection=projection)
 
     def forward(self, model):
         pair = self.t.index_select(0, self.index).view(2)
@@ -155,6 +180,7 @@ class GraphCache:
         self.entries = OrderedDict()
         # Step graphs own the tables. Evicting the last user also releases its table.
         self.tables = WeakValueDictionary()
+        self.projections = WeakValueDictionary()
         self.warmed = False
         self.hits = 0
         self.captures = 0
@@ -162,9 +188,11 @@ class GraphCache:
         self.full_steps = True
         self.gpu_steps = 0
         self.dispatch_ms = 0.0
+        self.prepare_ms = 0.0
 
     def run_steps(self, model, x, schedule, phases, times):
         """Prepare all segments before advancing x so a capture failure can fall back."""
+        preparing = time.perf_counter()
         ready = []
         prepared = {}
         reusable = self.capacity and x.shape[1] <= self.step_frame_limit
@@ -174,9 +202,12 @@ class GraphCache:
         if not (self.capacity and 32 <= len(times) <= 64):
             times = None
         for start, end, name, scales, cond, mask in phases:
-            key = ("step", name, scales, x.shape, x.dtype, x.device, schedule.shape, times,
-                   tuple((getattr(cond, f.name).shape, getattr(cond, f.name).dtype)
-                         for f in fields(cond)))
+            # Different packed branches can coexist until the last step, even
+            # with identical shapes. Never let them overwrite one another.
+            projection_key = (name, x.device, x.dtype,
+                              tuple((getattr(cond, f.name).shape, getattr(cond, f.name).dtype)
+                                    for f in fields(cond)))
+            key = ("step", projection_key, scales, x.shape, schedule.shape, times)
             # A guidance interval may use the same branch before and after
             # the guided segment. Its input conditions are identical here.
             if key in prepared:
@@ -201,7 +232,7 @@ class GraphCache:
                 try:
                     graph = StepGraph(self.stream, model, x, schedule, cond, mask,
                                       None if reusable else kv,
-                                      scales, times)
+                                      scales, times, projection_key)
                 except torch.cuda.OutOfMemoryError:
                     raise
                 except RuntimeError as exc:
@@ -219,6 +250,7 @@ class GraphCache:
             prepared[key] = graph
             ready.append((start, end, graph))
         begin = time.perf_counter()
+        self.prepare_ms = (begin-preparing)*1000
         for start, end, graph in ready:
             x = graph.run(x, schedule, start, end)
             self.gpu_steps += end-start

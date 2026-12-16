@@ -194,6 +194,7 @@ class InferenceRuntime:
         # Adapter directory -> name of the adapter once it is loaded into the model.
         self._lora_adapter_names: dict[str, str] = {}
         self._reference_wavs = ReferenceWavCache()
+        self._encoders_warmed = False
 
     # ------------------------------------------------------------------------ loading
 
@@ -771,6 +772,17 @@ class InferenceRuntime:
         log_fn(msg)
         return target_frames, target_samples
 
+    def _encode_for_sampling(self, plan, batch):
+        # The first synthesis also initializes the cuDNN plans for later
+        # reference and continuation requests on this worker.
+        skip = self._encoders_warmed and plan.num_candidates == 1 and not self.is_meanflow
+        return self.model.encode_conditions(
+            batch, include_prefix=False,
+            empty_voice=skip and not (plan.req.voice_caption or "").strip(),
+            empty_style=skip and not (plan.req.style_caption or "").strip(),
+            empty_speaker=skip and not plan.uses_speaker,
+        ).drop_rows(batch)
+
     def _predicted_target_length(
         self,
         plan: RequestPlan,
@@ -793,8 +805,7 @@ class InferenceRuntime:
             log_frames = self.model.duration_from_batch(duration_batch)
         else:
             # Both passes use identical text, reference and caption inputs in this case.
-            encoded = self.model.encode_conditions(duration_batch, include_prefix=False)
-            plan.encoded_conditions = encoded.drop_rows(duration_batch)
+            plan.encoded_conditions = self._encode_for_sampling(plan, duration_batch)
             log_frames = self.model.duration_log_frames(plan.encoded_conditions, new_text_ids)
         predicted_frames = torch.expm1(log_frames).float().mean().item()
         min_frames = max(1, math.ceil(plan.min_seconds * self.codec.sample_rate / hop_length))
@@ -838,10 +849,13 @@ class InferenceRuntime:
             first.guidance, scale_tag=DEFAULT_TAG_SCALE if tag_scale is None else tag_scale
         )
         start = start_timer(self.model_device)
-        batch = {
+        batch = first.condition_batch if len(plans) == 1 else {
             key: _right_pad_cat([plan.condition_batch[key] for plan in plans])
             for key in first.condition_batch
         }
+        single = len(plans) == 1 and first.num_candidates == 1 and not self.is_meanflow
+        if single and first.encoded_conditions is None:
+            first.encoded_conditions = self._encode_for_sampling(first, batch)
         latents = generate_latents(
             self.model,
             batch,
@@ -859,8 +873,10 @@ class InferenceRuntime:
             speaker_uncond_mode=first.req.speaker_uncond_mode,
             rf_options=first.rf_options,
             encoded_conditions=first.encoded_conditions if len(plans) == 1 else None,
+            empty_history=single and self._encoders_warmed and len(first.history_latent) == 0,
             step_callback=step_callback,
         )
+        self._encoders_warmed = True
         stage = "sample_meanflow" if self.is_meanflow else "sample_rf"
         _record_stage(plans, stage, elapsed_seconds(start, self.model_device), log_fn)
         return latents

@@ -15,6 +15,8 @@ from .compatibility import paths
 from .scheduling import performance_cores
 from irodori_tts.velocity_graph import GraphCache
 from irodori_tts.cuda_rotary import enable_rotary
+from irodori_tts.cuda_adaln import enable_adaln
+from irodori_tts.cuda_swiglu import enable_swiglu
 
 # Inherit upstream types/defaults. Do not expose tensor deserialization through HTTP.
 EXCLUDE = {"ref_latent", "ref_latents", "ref_embed", "continuation_latent", "lora_adapter",
@@ -57,6 +59,7 @@ class Engine:
         self.prefer_fast = device.startswith("cuda") and cfg["performance_cores"]
         self.graphs = None
         fused_rotary = False
+        fused_adaln = fused_swiglu = False
         if device.startswith("cuda") and cfg["cuda_graphs"] and dtype == "bfloat16":
             capacity = max(0, min(8, int(cfg["graph_cache_entries"]))) if config["cache"]["enabled"] else 0
             self.graphs = GraphCache(self.runtime.model_device, capacity)
@@ -64,11 +67,16 @@ class Engine:
             self.runtime.model.velocity_graphs = self.graphs
             if cfg.get("fused_rotary", True):
                 fused_rotary = enable_rotary(self.runtime.model)
+            if cfg.get("fused_adaln", True):
+                fused_adaln = enable_adaln(self.runtime.model)
+            if cfg.get("fused_swiglu", True):
+                fused_swiglu = enable_swiglu(self.runtime.model)
         self.cache.max_entries = int(config["cache"]["max_entries"]) if config["cache"]["enabled"] else 0
         self.defaults = config["inference"]
         if self.cuda:
             torch.cuda.synchronize()
         self.info = dict(device=device, dtype=dtype, codec_device=codec, fused_rotary=fused_rotary,
+                         fused_adaln=fused_adaln, fused_swiglu=fused_swiglu,
                          codec_dtype=str(self.runtime.codec.dtype), load_peak_mib=self.memory()["peak_mib"],
                          gpu=torch.cuda.get_device_name() if self.cuda else None,
                          sample_rate=self.runtime.codec.sample_rate, load_s=perf_counter()-start)
@@ -103,6 +111,7 @@ class Engine:
         steps_before = graphs.gpu_steps if graphs else 0
         if graphs:
             graphs.dispatch_ms = 0.0
+            graphs.prepare_ms = 0.0
         def log_duration(message):
             if message.startswith("[target_duration] "):
                 print(f"[生成中] 预计音频时长 {message.split()[-1]} 秒（变速前）", flush=True)
@@ -124,6 +133,7 @@ class Engine:
                          graph_captures=graphs.captures-captures_before if graphs else 0,
                          gpu_steps=graphs.gpu_steps-steps_before if graphs else 0,
                          dispatch_ms=graphs.dispatch_ms if graphs else 0,
+                         graph_prepare_ms=graphs.prepare_ms if graphs else 0,
                          steps=req.num_steps or DEFAULT_RF_STEPS, cache_hit=self.cache.hits>hits,
                          **self.memory())
             return data, result.sample_rate, stats

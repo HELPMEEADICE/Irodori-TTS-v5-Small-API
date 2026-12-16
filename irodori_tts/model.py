@@ -575,7 +575,8 @@ class TextToLatentRFDiT(nn.Module):
         return state, patch_mask, positions, target_start
 
     def encode_conditions(
-        self, batch: Mapping[str, torch.Tensor], *, include_prefix: bool = True
+        self, batch: Mapping[str, torch.Tensor], *, include_prefix: bool = True,
+        empty_voice: bool = False, empty_style: bool = False, empty_speaker: bool = False,
     ) -> Conditions:
         """Encode a collated batch.
 
@@ -589,20 +590,29 @@ class TextToLatentRFDiT(nn.Module):
         Duration Predictor does not use it, and the sampler encodes it separately.
         """
         text = self.encode_text(batch["text_ids"], batch["text_mask"])
-        voice = self._encode_tokens(
-            self.caption_encoder,
-            self.pretrained_caption_backbone,
-            batch["voice_ids"],
-            batch["voice_mask"],
-        )
-        style = self._encode_tokens(
-            self.style_encoder,
-            self.pretrained_caption_backbone,
-            batch["style_ids"],
-            batch["style_mask"],
-        )
-        voice, style = self.caption_norm(voice), self.style_norm(style)
-        speaker, speaker_mask = self._encode_speaker(batch, text)
+        # Single-request inference knows absent inputs before the transfer to CUDA.
+        # The token encoders mask their outputs to zero before bias-free RMSNorm.
+        # Match the original widths to keep the packed attention layout unchanged.
+        if empty_voice:
+            voice = text.new_zeros(*batch["voice_mask"].shape, self.cfg.caption_dim)
+        else:
+            voice = self.caption_norm(self._encode_tokens(
+                self.caption_encoder, self.pretrained_caption_backbone,
+                batch["voice_ids"], batch["voice_mask"],
+            ))
+        if empty_style:
+            style = text.new_zeros(*batch["style_mask"].shape, self.cfg.caption_dim)
+        else:
+            style = self.style_norm(self._encode_tokens(
+                self.style_encoder, self.pretrained_caption_backbone,
+                batch["style_ids"], batch["style_mask"],
+            ))
+        if empty_speaker and getattr(self, "speaker_inversion", None) is None:
+            # One masked dummy patch plus its masked summary token.
+            speaker = text.new_zeros(text.shape[0], 2, self.cfg.speaker_dim)
+            speaker_mask = batch["ref_mask"].new_zeros(text.shape[0], 2)
+        else:
+            speaker, speaker_mask = self._encode_speaker(batch, text)
         if include_prefix:
             prefix, prefix_mask, prefix_positions, target_start = self.encode_prefix(
                 batch["prefix_latent"], batch["prefix_mask"]

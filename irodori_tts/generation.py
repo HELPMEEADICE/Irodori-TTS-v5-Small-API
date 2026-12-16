@@ -55,6 +55,7 @@ def generate_latents(
     speaker_uncond_mode: str = "mask",
     rf_options: Mapping[str, Any] | None = None,
     encoded_conditions: Conditions | None = None,
+    empty_history: bool = False,
     step_callback: Callable[[int, int], None] | None = None,
 ) -> torch.Tensor:
     """Generate every row in one pass with the ordinary RF/MF sampler.
@@ -113,20 +114,23 @@ def generate_latents(
             text[tag_rows], text_mask[tag_rows] = state, mask
             untagged = (text, text_mask)
 
-        histories = _crop_histories(
-            batch, lengths, max_prefix_frames=max_prefix_frames, max_clip_frames=max_clip_frames
-        )
-        history, history_mask = pad_latents(histories)
-        prefix, prefix_mask, prefix_positions, target_start = model.encode_prefix(
-            history.to(device), history_mask.to(device)
-        )
-        conditions = replace(
-            conditions,
-            prefix=prefix,
-            prefix_mask=prefix_mask,
-            prefix_positions=prefix_positions,
-            target_start=target_start,
-        )
+        # Without history, include_prefix=False already produced exactly the
+        # required single masked zero patch, position and target start.
+        if not empty_history:
+            histories = _crop_histories(
+                batch, lengths, max_prefix_frames=max_prefix_frames, max_clip_frames=max_clip_frames
+            )
+            history, history_mask = pad_latents(histories)
+            prefix, prefix_mask, prefix_positions, target_start = model.encode_prefix(
+                history.to(device), history_mask.to(device)
+            )
+            conditions = replace(
+                conditions,
+                prefix=prefix,
+                prefix_mask=prefix_mask,
+                prefix_positions=prefix_positions,
+                target_start=target_start,
+            )
 
         width = max(lengths)
         latent_mask = (

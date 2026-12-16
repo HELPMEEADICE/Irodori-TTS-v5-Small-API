@@ -1,0 +1,70 @@
+"""Use fresh processes for each version, with one worker for startup and requests."""
+import hashlib
+import json
+from pathlib import Path
+import socket
+import statistics
+from concurrent.futures import ThreadPoolExecutor
+import sys
+import time
+import requests
+import uvicorn
+from api.config import isolate, settings
+
+if len(sys.argv) < 3:
+    sys.exit("Usage: variable_http.py TAG SOURCE_DIRECTORY [--compare JSON] [engine options]")
+tag = sys.argv.pop(1)
+source = Path(sys.argv.pop(1)).resolve()
+baseline = None
+if "--compare" in sys.argv:
+    index = sys.argv.index("--compare")
+    baseline = json.loads(Path(sys.argv[index+1]).read_text("utf8"))
+    del sys.argv[index:index+2]
+isolate()
+cfg = settings()
+import api
+api.__path__.insert(0,str(source/"api"))
+sys.path.insert(0,str(source))
+from api.inference import Engine
+from api.server import create_app
+assert Path(sys.modules["irodori_tts"].__file__).resolve().parent == source/"irodori_tts"
+assert Path(sys.modules["api.inference"].__file__).resolve().parent == source/"api"
+rows=[]
+phrases = ["おかえりなさい。今日も一日お疲れさまでした。","今日は久しぶりにみんなで練習できて、本当に楽しかったね。","明日のライブに向けて、もう少しだけ一緒に練習しませんか？","大丈夫、焦らずに、一つずつ確認していこう。","みんなの音がぴったり重なる瞬間が、私は一番好きなんだ。","今夜はゆっくり休んで、明日また元気に会おうね。"]
+with socket.socket() as sock, ThreadPoolExecutor(1) as worker, ThreadPoolExecutor(1) as pool, requests.Session() as client:
+    client.trust_env=False
+    sock.bind(("127.0.0.1",0))
+    engine=worker.submit(Engine,cfg).result()
+    url=f"http://127.0.0.1:{sock.getsockname()[1]}/v1/irodori/synthesize"
+    server=uvicorn.Server(uvicorn.Config(create_app(engine,cfg,worker=worker),access_log=False))
+    task=pool.submit(server.run,sockets=[sock])
+    try:
+        deadline = time.monotonic() + 30
+        while not server.started:
+            if task.done() or time.monotonic() > deadline:
+                raise RuntimeError("Failed to start local benchmark service")
+            time.sleep(.02)
+        for group, lengths in [("short",[0]*14),("vary",[16,23,18,30,15,24,19,32,21,17,27,20]),("auto",[0]*4),("after",[0]*6)]:
+            for i,seconds in enumerate(lengths):
+                p=dict(text="こんにちは！", seed=42+i)
+                if group in ("vary","auto"):
+                    seq=phrases[i%6:]+phrases[:i%6]
+                    p.update(text="".join(seq[:(3+i if not seconds else round(seconds/5))]),reference_audio=[str(Path("outputs/benchmark/声音 A.wav").resolve())])
+                    if seconds:p["seconds"]=seconds
+                start=time.perf_counter()
+                r=client.post(url,json=p,timeout=120)
+                wall=time.perf_counter()-start
+                if not r.ok: raise RuntimeError(r.text)
+                row=dict(group=group,index=i,wall=wall,sha=hashlib.sha256(r.content).hexdigest(),**json.loads(r.headers["x-tts-stats"]))
+                if baseline is not None:
+                    for key in ("group", "index", "sha", "sample_rate"):
+                        assert row[key] == baseline[len(rows)][key], (group, i, key)
+                rows.append(row)
+                print(group,i,round(wall,3),row["audio_s"],row["graph_hits"],row["reserved_mib"],flush=True)
+                Path(f"outputs/variable-{tag}.json").write_text(json.dumps(rows,indent=2),"utf8")
+            print(group, "median seconds", statistics.median(r["wall"] for r in rows[-len(lengths):]))
+        if baseline is not None:
+            assert len(rows) == len(baseline)
+    finally:
+        server.should_exit=True
+        task.result()

@@ -2,7 +2,31 @@
 
 本次只修改开发目录，原 dist 压缩包仍是旧版本。当前运行入口为 run-small.bat。配置、权重和推理口径保持标准 Small、主模型 BF16、Codec FP32、40 步、48 kHz WAV，单模型串行。
 
-## 最新更新 · HTTP 首次参考延迟和长句
+## 最新更新 · 连续变长的长句和无参考短句
+
+本轮在 RTX 5080 Laptop GPU 上按相同顺序运行两个单独的服务进程，保留默认 40 步、BF16 主模型、FP32 编解码器和 48 kHz WAV。比较[上一版](https://github.com/HELPMEEADICE/Irodori-TTS-v5-Small-API/commit/2c6d0d6d3e96917e5230c2125b4ca5206033fb0e)和本轮优化版，36 对 HTTP 请求的 WAV SHA256 全部相同，36 对的端到端耗时均降低。另有[标准回归](tools/benchmark.py)的 15 个 WAV 与历史基准逐字节一致。
+
+| HTTP 场景 | 请求数 | 旧版中位数 | 新版中位数 | 耗时降低 |
+|---|---:|---:|---:|---:|
+| 每次切换文本及指定时长，15–32 秒 | 12 | 928 ms | 841 ms | 9.4% |
+| 换文本并自动预测时长，15.88–33.60 秒 | 4 | 1006 ms | 947 ms | 5.9% |
+| 无参考短句，换种子 | 14 | 198 ms | 117 ms | 40.8% |
+| 完成长句后再测同一短句 | 6 | 172 ms | 126 ms | 26.5% |
+
+计时包含请求和收取 WAV，不含进程启动。指定时长的 12 条都未命中完整采样步图，采样中位数 669 → 602 ms，解码 160 → 161 ms。换文本和长度时，输入条件形状相同的分支可以共享投影图，每次都刷新输入和 KV。形状不匹配时仍会构图。响应头 X-TTS-Stats 中 graph_prepare_ms 记录准备各阶段图的主机耗时，已计入采样，本组中位数约 35 ms。
+
+此前短句回退仅测两次。扩大样本后发现旧版即使两张采样图都命中，仍会反复运行无输入的音色、风格、说话人及前文编码器。现在首次仍完整预热，之后单请求的空条件直接生成相同形状的全掩码占位张量。第一组短句时长预测中位数由 67.8 降至 15.2 ms，采样由 114.8 降至 88.1 ms，排队和线程调度中位数合计低于 0.1 ms。这说明了可消除的开销，无法据此确定历史上两次请求波动的唯一原因。
+
+CUDA 路径保留原始 FP32 均方归约和 BF16 舍入。减少 RMSNorm 的中间张量读写，融合 AdaLN 的逐元素运算。SwiGLU 使用当前 PyTorch 对全部 65536 种 BF16 位模式算出的 SiLU 表，再乘另一分支。配置 model.fused_adaln、model.fused_swiglu 可分别关闭新内核，编译或启动校验失败时走 PyTorch。/healthz 的 info 显示实际启用情况。
+
+测试期间 GPU 运行状态有变化，最早的旧版指定时长中位数为 1342 ms，复测为 928 ms。表中只用相邻的复测基线和最终轮，避免夸大收益。数据只代表本机和所测输入。复测时将提交 2c6d0d6 的 api 和 irodori_tts 目录放入 cache/varbase。先准备 outputs/benchmark/声音 A.wav，再依次执行以下测试。脚本会自动启停本地服务。
+
+```bat
+build_venv\python.exe -B -u -X utf8 tests\variable_http.py old-check cache/varbase
+build_venv\python.exe -B -u -X utf8 tests\variable_http.py new-check . --compare outputs/variable-old-check.json
+```
+
+## 上一轮 · HTTP 首次参考延迟和长句
 
 RTX 5080 Laptop GPU，保持 40 步、BF16 主模型、FP32 编解码器和 48 kHz。用本轮开始前的旧版服务和新版服务先后在空闲端口跑同一组 25 条 HTTP 请求，WAV SHA256 全部一致。两个模型同时驻留时，33 秒组曾挤满显存，已排除该轮数据。下表按单服务实测，含 HTTP 传输，排除启动和预热。不同轮次会受硬件负载影响。
 

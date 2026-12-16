@@ -1,7 +1,8 @@
 """Test long-clip graph admission and eviction without initializing CUDA."""
 from dataclasses import dataclass
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+from contextlib import nullcontext
 
 import torch
 from irodori_tts import velocity_graph as vg
@@ -12,8 +13,11 @@ class Context:
     text: torch.Tensor
 
 
+RealStepGraph = vg.StepGraph
+
+
 class StubGraph:
-    def __init__(self, stream, model, x, schedule, cond, mask, kv, scales, times):
+    def __init__(self, stream, model, x, schedule, cond, mask, kv, scales, times, projection_key):
         self.x = x
         self.kv = kv if kv is not None else model.project_context(cond)
 
@@ -34,6 +38,38 @@ def exercise(cache, length, kv_mib=1):
     assert y.eq(12).all()
 
 
+def check_projections():
+    """Host tensors and fake captures verify ownership and refresh across length changes."""
+    cache = vg.GraphCache("cuda", 4)
+    cache.warmed = True
+    model = SimpleNamespace(velocity_graphs=cache, project_context=lambda c: [(c.text,)])
+    def run(frames, tokens, value):
+        x = torch.zeros(1, frames, 1)
+        mask = torch.ones(1, frames, dtype=torch.bool)
+        first = Context(torch.full((1, tokens, 1), value))
+        second = Context(first.text + 1)
+        phases = [(0, 6, "a", (), first, mask), (6, 12, "b", (), second, mask)]
+        cache.run_steps(model, x, torch.zeros(12, 2), phases, tuple(range(12)))
+        assert cache.prepare_ms > 0
+        return list(cache.entries.values())
+
+    with (patch.object(vg, "StepGraph", RealStepGraph),
+          patch.object(torch.cuda, "CUDAGraph", MagicMock), patch.object(torch.cuda, "stream", nullcontext),
+          patch.object(vg.StepGraph, "forward", lambda g, m: g.x)):
+        a, b = run(400, 8, 1)
+        c, d = run(500, 8, 11)
+        assert a.projection is c.projection and b.projection is d.projection
+        assert c.cond.text.eq(11).all() and d.cond.text.eq(12).all()
+        assert c.projection.graph.replay.call_count == 2
+        run(500, 8, 21)
+        assert cache.hits == 2 and c.cond.text.eq(21).all() and d.cond.text.eq(22).all()
+        e, f = run(500, 9, 31)
+        assert e.projection is not c.projection and f.projection is not d.projection
+        del a, b, c, d, e, f
+        cache.clear()
+        assert not cache.projections
+
+
 if __name__ == "__main__":
     with (patch.object(vg, "StepGraph", StubGraph), patch.object(vg, "wait_for_stream"),
           patch.object(torch.cuda, "Stream"), patch.object(torch.cuda, "get_device_properties") as props,
@@ -42,6 +78,9 @@ if __name__ == "__main__":
           patch.object(torch.cuda, "memory_allocated", return_value=3 << 30),
           patch.object(torch.cuda, "empty_cache") as reclaim):
         props.return_value.total_memory = 16 << 30
+        memory.return_value = (8 << 30, 16 << 30)
+        check_projections()
+        memory.reset_mock()
         memory.return_value = (8 << 30, 16 << 30)
         cache = vg.GraphCache("cuda", 4)
         cache.warmed = True

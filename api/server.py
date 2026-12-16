@@ -139,7 +139,7 @@ def create_app(engine, config, *, worker=None):
         if len(results) > 1:
             # Timing stages can be absent from some segments. Keep steps and
             # seed as per-segment settings, but aggregate the work performed.
-            totals = {"graph_hits", "graph_captures", "gpu_steps", "dispatch_ms"}
+            totals = {"graph_hits", "graph_captures", "gpu_steps", "dispatch_ms", "graph_prepare_ms"}
             for key in set().union(*(r[2] for r in results)):
                 if key.endswith("_s") or key in totals:
                     stats[key] = sum(r[2].get(key, 0) for r in results)

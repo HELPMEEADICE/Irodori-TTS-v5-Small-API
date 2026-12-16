@@ -72,8 +72,12 @@ class LowRankAdaLN(nn.Module):
     def forward(self, x: torch.Tensor, cond_embed: torch.Tensor | None, modulation=None):
         shift, scale, gate = self.modulation(cond_embed) if modulation is None else modulation
         x_dtype = x.dtype
+        fused = getattr(self, "fused_adaln", None)
+        if fused is not None and x_dtype == torch.bfloat16 and torch.is_inference_mode_enabled():
+            return fused(x, self.eps, shift, scale), gate
         x = x.float()
-        x = x * torch.rsqrt((x * x).mean(dim=-1, keepdim=True) + self.eps)
+        inv = torch.rsqrt((x * x).mean(dim=-1, keepdim=True) + self.eps)
+        x = x * inv
         x = x * scale + shift
         return x.to(x_dtype), gate
 
@@ -88,6 +92,9 @@ class SwiGLU(nn.Module):
         self.w3 = nn.Linear(dim, hidden_dim, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        fused = getattr(self, "fused_swiglu", None)
+        if fused is not None and torch.is_inference_mode_enabled():
+            return self.w2(fused(self.w1(x), self.w3(x)))
         return self.w2(F.silu(self.w1(x)) * self.w3(x))
 
 
