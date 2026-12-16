@@ -42,6 +42,12 @@ def check_decode():
         decode(400)
         assert model.decode.call_count == calls + 3
         assert buffers.pool is None and buffers.capacity == 0
+        allocate.reset_mock(side_effect=True)
+        buffers = DecodePool(max_frames=384)
+        decode(385)
+        decode(1500)
+        decode(1536)
+        assert allocate.call_count == 2 and buffers.capacity == 384
 
 
 def check_graphs():
@@ -63,6 +69,8 @@ def check_graphs():
 def check_cuda_graph_lifetime():
     """Validate native allocator ownership against the installed PyTorch build."""
     cache = GraphCache("cuda", 2, reuse_pools=True)
+    scratch = cache.step_pool()
+    assert scratch is not None and cache.step_pool() == scratch
     x = torch.ones(1024, device="cuda")
     cache.stream.wait_stream(torch.cuda.current_stream())
 
@@ -88,6 +96,9 @@ def check_cuda_graph_lifetime():
     assert third.pool() == key
     third.replay()
     assert c.eq(4).all() and b.eq(3).all()
+    assert scratch not in (key, second.pool())
+    cache.clear()
+    assert cache.scratch is None
 
 
 if __name__ == "__main__":

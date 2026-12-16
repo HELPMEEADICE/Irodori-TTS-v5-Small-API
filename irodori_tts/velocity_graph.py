@@ -17,9 +17,11 @@ SHORT_FRAMES = 320
 LONG_FRAMES = 1024
 
 
-def _long_graph_headroom(device, *, shorter=False):
+def _long_graph_headroom(device, *, shorter=False, tiled=False):
     """A completed long decode can leave several GiB idle in PyTorch's pool."""
-    minimum = 4 * 1024**3
+    # With bounded decoding, the same private buffers serve the next clip.
+    # Releasing idle blocks cannot reclaim those live pools.
+    minimum = (1 if tiled else 4) * 1024**3
     free, total = torch.cuda.mem_get_info(device)
     if free < minimum:
         idle = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
@@ -163,10 +165,7 @@ class StepGraph(VelocityGraph):
         # Step replays are serialized. Only their scratch storage can overlap:
         # x and index are allocated outside capture, and geometry and KV have
         # separate pools. No tensor allocated during a step escapes its replay.
-        pool = None
-        if model.velocity_graphs.reuse_pools:
-            pool = next((g.graph.pool() for g in model.velocity_graphs.entries.values()
-                         if isinstance(g, StepGraph)), None)
+        pool = model.velocity_graphs.step_pool()
         super().__init__(stream, model, x, schedule, cond, mask, kv,
                          single_use=kv is not None, projection=projection, scratch_pool=pool)
 
@@ -202,10 +201,12 @@ class StepGraph(VelocityGraph):
 
 
 class GraphCache:
-    def __init__(self, device, capacity, *, reuse_pools=False):
+    def __init__(self, device, capacity, *, reuse_pools=False, tiled_decoder=False):
         self.stream = torch.cuda.Stream(device=device)
         self.capacity = capacity
         self.reuse_pools = reuse_pools
+        self.tiled_decoder = tiled_decoder
+        self.scratch = None
         self.pools = []
         # Long captures retain private scratch buffers through codec decode.
         # Keep the previous memory policy on smaller cards.
@@ -224,6 +225,16 @@ class GraphCache:
         self.gpu_steps = 0
         self.dispatch_ms = 0.0
         self.prepare_ms = 0.0
+
+    def step_pool(self):
+        # On smaller cards every long step graph is single-use. Keep the
+        # scratch pool even when there is no cached short graph to borrow from.
+        if not self.reuse_pools:
+            return None
+        if self.scratch is None:
+            with torch.cuda.device(self.stream.device):
+                self.scratch = torch.cuda.MemPool()
+        return self.scratch.id
 
     def idle_pool(self):
         # A live graph holds a reference to its pool. Reuse its blocks only
@@ -260,7 +271,8 @@ class GraphCache:
         # Consecutive growing clips can otherwise exhaust WDDM device memory
         # with idle buffers from the previous (smaller) convolution shapes.
         if x.shape[1] > LONG_FRAMES:
-            _long_graph_headroom(x.device)
+            _long_graph_headroom(x.device, tiled=self.tiled_decoder and self.reuse_pools
+                                 and x.shape[1] <= 1536)
         prepare = getattr(model, "prepare_long_projections", None)
         if prepare is not None and x.shape[1] >= 750:
             for _, _, _, scales, _, _ in phases:
@@ -345,6 +357,7 @@ class GraphCache:
 
     def clear(self):
         self.entries.clear()
+        self.scratch = None
         self.pools.clear()
 
     def evaluate(self, model, name, local, x, tau, cond, mask, kv):

@@ -12,14 +12,20 @@ import uvicorn
 from api.config import isolate, settings
 
 if len(sys.argv) < 3:
-    sys.exit("Usage: variable_http.py TAG SOURCE_DIRECTORY [--auto-long | --over-30 | --mixed] [--compare JSON] [engine options]")
+    sys.exit("Usage: variable_http.py TAG SOURCE_DIRECTORY [--auto-long | --over-30 | --mixed | --minute] [--simulate-8gb] [--compare JSON] [engine options]")
 tag = sys.argv.pop(1)
 source = Path(sys.argv.pop(1)).resolve()
 baseline = None
-over_30 = "--over-30" in sys.argv
+simulate = "--simulate-8gb" in sys.argv
+if simulate:
+    sys.argv.remove("--simulate-8gb")
+minute = "--minute" in sys.argv
+over_30 = minute or "--over-30" in sys.argv
 mixed = "--mixed" in sys.argv
 auto_long = over_30 or "--auto-long" in sys.argv
-if mixed:
+if minute:
+    sys.argv.remove("--minute")
+elif mixed:
     sys.argv.remove("--mixed")
 elif over_30:
     sys.argv.remove("--over-30")
@@ -42,6 +48,19 @@ sys.path.insert(0,str(source))
 from api.inference import Engine
 from api.server import create_app
 import torch
+if simulate:
+    # Limit real allocator requests, leaving 2 GiB for the driver and desktop.
+    # Model the smaller device's free-space reports for graph admission only.
+    budget = 6 << 30
+    total = torch.cuda.get_device_properties(0).total_memory
+    torch.cuda.set_per_process_memory_fraction(budget / total, 0)
+    real_memory = torch.cuda.mem_get_info
+
+    def limited_memory(device=None):
+        free, size = real_memory(device)
+        return max(0, (8 << 30) - (size - free)), 8 << 30
+
+    torch.cuda.mem_get_info = limited_memory
 assert Path(sys.modules["irodori_tts"].__file__).resolve().parent == source/"irodori_tts"
 assert Path(sys.modules["api.inference"].__file__).resolve().parent == source/"api"
 rows=[]
@@ -50,6 +69,8 @@ with socket.socket() as sock, ThreadPoolExecutor(1) as worker, ThreadPoolExecuto
     client.trust_env=False
     sock.bind(("127.0.0.1",0))
     engine=worker.submit(Engine,cfg).result()
+    if simulate and engine.graphs is not None:
+        engine.graphs.step_frame_limit = 320
     if auto_long or mixed:
         # Keep the last mono output alive until after HTTP timing, then hash it.
         synthesize = engine.synthesize
@@ -69,7 +90,9 @@ with socket.socket() as sock, ThreadPoolExecutor(1) as worker, ThreadPoolExecuto
                 raise RuntimeError("Failed to start local benchmark service")
             time.sleep(.02)
         groups = [("short",[0]*14),("vary",[16,23,18,30,15,24,19,32,21,17,27,20]),("auto",[0]*4),("after",[0]*6)]
-        if mixed:
+        if minute:
+            groups = [("first", [0]), ("minute", [60]*10)]
+        elif mixed:
             lengths = [4.24, 16, 2, 23, 6, 18, 30, 1.32, 15, 24, 19, 32, 21, 17, 27, 20]
             groups = [("mixed", lengths), ("reverse", lengths[::-1]), ("again", lengths)]
         elif over_30:
@@ -108,11 +131,18 @@ with socket.socket() as sock, ThreadPoolExecutor(1) as worker, ThreadPoolExecuto
                 row=dict(group=group,index=i,wall=wall,sha=hashlib.sha256(r.content).hexdigest(),**json.loads(r.headers["x-tts-stats"]))
                 if engine.cuda:
                     row["peak_reserved_mib"] = round(torch.cuda.max_memory_reserved() / 2**20)
+                    if simulate:
+                        stats = torch.cuda.memory_stats()
+                        row["ooms"] = stats["num_ooms"]
+                        row["alloc_retries"] = stats["num_alloc_retries"]
+                        assert row["peak_reserved_mib"] <= budget >> 20 and not row["ooms"], row
                 if auto_long or mixed:
                     assert len(raw) == 1
                     row["raw_sha"] = hashlib.sha256(raw.pop().tobytes()).hexdigest()
                     if over_30 and group != "first":
                         assert row["audio_s"] > 30, row["audio_s"]
+                    if group == "minute":
+                        assert row["audio_s"] == 60 and row["gpu_steps"] == 40, row
                 if baseline is not None:
                     for key in compare_keys:
                         assert row[key] == baseline[len(rows)][key], (group, i, key)

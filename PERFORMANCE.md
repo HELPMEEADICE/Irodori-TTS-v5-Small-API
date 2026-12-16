@@ -1,5 +1,51 @@
 # Windows 非流式推理优化
 
+## 2026-12-17 · 60 秒长句的解码峰值
+
+对照版本为 [b6b072f](https://github.com/HELPMEEADICE/Irodori-TTS-v5-Small-API/commit/b6b072f)。使用 RTX 5080 Laptop 16 GiB、40 步、BF16 主模型、FP32 GPU 解码和 48 kHz WAV。每轮独立启动服务，先合成一条 4.24 秒参考短句，再连续合成 10 条指定 60 秒的日语音频，轮换文本并使用种子 42–51。两轮交换新旧版顺序，耗时统计只计 60 秒请求。
+
+旧版使用整卡。新版通过 `--simulate-8gb` 将 PyTorch 分配器实际限制在 6 GiB，模拟 8 GiB 的可用显存报告和 320 帧图缓存上限，给桌面和驱动留出 2 GiB 预算。这些限制只在测试进程内生效。**尚未在实体 8 GiB 卡上验证**。PyTorch 预留峰值包含活跃张量和空闲缓存，不包含驱动、桌面或其他程序的占用。
+
+| 60 秒实测项目 | 旧版 | 分块版 |
+|---|---:|---:|
+| 解码器单测临时张量峰值 | 5280 MiB | 1065 MiB |
+| 解码器单测中位耗时 | 419.39 ms | 418.97 ms |
+| 服务推理已分配峰值 | 8030 MiB | 3815 MiB |
+| 服务预留峰值，第一轮 / 第二轮 | 9260 / 9260 MiB | 5230 / 5210 MiB |
+| 服务解码中位耗时 | 422.6 ms | 420.6 ms |
+| 服务推理中位耗时 | 2.298 s | 2.208 s |
+| HTTP 中位耗时 | 2.325 s | 2.226 s |
+
+两轮限额测试均无 OOM 或分配重试，各轮第一条 60 秒请求完成后预留显存保持不变。20 对原始 FP32 波形和 WAV 的 SHA256 全部一致。显卡频率会波动，耗时差异不代表固定加速比。单测独立运行于整卡，使用 13 种长度逐样本比较，包括分块阈值两侧、末尾不整除和 1536 帧上限。1500 帧用 10 组随机输入交替顺序运行，计时跳过前两组。
+
+### 连续变长与短句
+
+- 默认整卡混跑 48 条 1.32–32 秒请求，预留峰值从 6856 降至 5222 MiB，已分配峰值从 5575 降至 4072 MiB。累计推理耗时为 40.97 秒，旧版两轮为 40.14 和 42.05 秒。原始波形、WAV、GPU 采样步数、图捕获和命中数逐条一致。
+- 另测 1 条参考短句和 22 条 31–60 秒长句。默认整卡下，预留峰值从 9504 降至 5454 MiB，累计推理耗时旧版两轮为 32.47 和 33.00 秒，分块版为 30.64 秒。模拟 8 GiB 时，预留峰值 5426 MiB，累计 35.82 秒，无 OOM 或分配重试。小显存策略只缓存 320 帧以内的图，这组图命中从 8 次降到 0 次，捕获从 38 次增至 46 次。两种策略各 23 条的波形和 WAV 均与旧版一致。
+
+### 工作方式与开销
+
+- 仅对通过自检的单候选 CUDA FP32 融合解码器，在 385–1536 帧时分块执行最后两级上采样。前两级仍处理完整输入。每块两侧保留足够的卷积上下文，丢弃边缘后拼接有效样本，无交叉淡化。384 帧只限制解码池的预分配估算，不裁剪音频。
+- 同一引擎串行复用采样步临时显存，包括小显存卡上不进入缓存的长句图。图状态和跨步输出独立保存。清空图缓存时一并释放临时池。
+- 启动时用独立随机数生成器对 449 帧输入做一次 FP32 逐位自检。加载阶段已分配峰值从 2782 升至 4256 MiB，预热后两版均为已分配 2718、预留 3176 MiB。该检查只覆盖代表性输入，其他 GPU 和 cuDNN 组合可再运行下方单测。若布局不兼容或自检未通过，自动使用原整段解码，显存需求也会随之升高。
+- 查看 `/healthz` 的 `info.tiled_decoder` 确认是否启用。设置 `model.tiled_decoder: false` 并重启可关闭分块。CPU 解码、关闭融合或关闭显存池复用时不启用分块。
+
+### 复测长句
+
+准备 `outputs/benchmark/声音 A.wav` 和本地模型。在实体 8 GiB 卡上可直接运行 `build_venv\python.exe -B -X utf8 tests\variable_http.py minute-local . --minute`，检查 `outputs/variable-minute-local.json` 中的峰值和耗时。可用以下 PowerShell 命令导出基线并复测。整段解码基线和解码器单测均需足够显存。
+
+```powershell
+New-Item -ItemType Directory -Force cache | Out-Null
+git archive -o cache/baseb6.zip b6b072f api irodori_tts
+Expand-Archive cache/baseb6.zip cache/baseb6
+build_venv\python.exe -B -X utf8 tests\tiled_decoder.py
+build_venv\python.exe -B -X utf8 tests\variable_http.py minute-base cache/baseb6 --minute
+build_venv\python.exe -B -X utf8 tests\variable_http.py minute-tile . --minute --simulate-8gb --compare outputs/variable-minute-base.json
+build_venv\python.exe -B -X utf8 tests\variable_http.py pools-long cache/baseb6 --over-30
+build_venv\python.exe -B -X utf8 tests\variable_http.py tile-long . --over-30 --simulate-8gb --compare outputs/variable-pools-long.json
+build_venv\python.exe -B -X utf8 tests\variable_http.py tile-long-normal . --over-30 --compare outputs/variable-pools-long.json
+```
+
 ## 2026-12-17 · 混合长度连续推理的预留显存
 
 在 RTX 5080 Laptop GPU（16 GiB）上与 [61c570f](https://github.com/HELPMEEADICE/Irodori-TTS-v5-Small-API/commit/61c570f) 对照。每次独立启动服务，保留 40 步采样、BF16 主模型、FP32 解码和 48 kHz WAV。混合测试每轮连续请求 48 次，时长 1.32–32 秒，按正序、倒序、再正序执行并轮换日语文本。第一轮先测旧版，第二轮先测新版。长句组先合成一条参考短句，再连续测试 31–60 秒音频。

@@ -20,6 +20,7 @@ model:
   fused_adaln: true
   fused_swiglu: true
   fused_decoder: true
+  tiled_decoder: true
   reuse_cuda_pools: true
   graph_cache_entries: 4
 inference:

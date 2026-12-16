@@ -17,7 +17,7 @@ from irodori_tts.velocity_graph import GraphCache
 from irodori_tts.cuda_rotary import enable_rotary
 from irodori_tts.cuda_adaln import enable_adaln
 from irodori_tts.cuda_swiglu import enable_swiglu
-from irodori_tts.cuda_decoder import enable_fused_decoder
+from irodori_tts.cuda_decoder import TILE_THRESHOLD, enable_fused_decoder, enable_tiled_decoder
 from irodori_tts.codec import DecodePool
 from irodori_tts.cuda_kv import enable_kv
 from irodori_tts.long_projections import enable_long_projections
@@ -65,16 +65,21 @@ class Engine:
         reuse_pools = (self.cuda and cfg.get("reuse_cuda_pools", True)
                        and hasattr(torch.cuda, "MemPool") and hasattr(torch.cuda.MemPool, "use_count")
                        and torch.cuda.get_allocator_backend() == "native")
+        tiled_decoder = False
         if (fused_decoder and reuse_pools and self.runtime.codec.dtype == torch.float32
                 and self.runtime.codec.model.hop_length == 1920):
-            self.runtime.codec.decode_pool = DecodePool()
+            if cfg.get("tiled_decoder", True):
+                tiled_decoder = enable_tiled_decoder(self.runtime.codec.model.decoder)
+            self.runtime.codec.decode_pool = DecodePool(max_frames=TILE_THRESHOLD if tiled_decoder else 1536)
         self.prefer_fast = device.startswith("cuda") and cfg["performance_cores"]
         self.graphs = None
         fused_rotary = fused_kv = long_projections = False
         fused_adaln = fused_swiglu = False
         if device.startswith("cuda") and cfg["cuda_graphs"] and dtype == "bfloat16":
             capacity = max(0, min(8, int(cfg["graph_cache_entries"]))) if config["cache"]["enabled"] else 0
-            self.graphs = GraphCache(self.runtime.model_device, capacity, reuse_pools=reuse_pools and capacity > 0)
+            self.graphs = GraphCache(self.runtime.model_device, capacity,
+                                     reuse_pools=reuse_pools and capacity > 0,
+                                     tiled_decoder=tiled_decoder)
             self.graphs.full_steps = cfg["gpu_steps"]
             self.runtime.model.velocity_graphs = self.graphs
             if cfg.get("long_projections", True) and self.graphs.full_steps:
@@ -95,6 +100,7 @@ class Engine:
                          fused_adaln=fused_adaln, fused_swiglu=fused_swiglu,
                          fused_decoder=fused_decoder, fused_kv=fused_kv, codec_dtype=str(self.runtime.codec.dtype),
                          decoder_pool=self.runtime.codec.decode_pool is not None,
+                         tiled_decoder=tiled_decoder,
                          graph_pools=bool(self.graphs and self.graphs.reuse_pools),
                          long_projections=long_projections, load_peak_mib=self.memory()["peak_mib"],
                          gpu=torch.cuda.get_device_name() if self.cuda else None,

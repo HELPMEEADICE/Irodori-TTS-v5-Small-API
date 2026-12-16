@@ -148,6 +148,10 @@ if __name__ == "__main__":
         reclaim.assert_called_once()
         assert [g.x.shape[1] for g in cache.entries.values()] == [320, 320, 650, 650]
         memory.side_effect = None
+        reclaim.reset_mock()
+        memory.return_value = (2 << 30, 8 << 30)
+        assert vg._long_graph_headroom("cuda", tiled=True)
+        reclaim.assert_not_called()
         for free, total in [(1, 16), (3, 12)]:
             reclaim.reset_mock()
             memory.return_value = (free << 30, total << 30)

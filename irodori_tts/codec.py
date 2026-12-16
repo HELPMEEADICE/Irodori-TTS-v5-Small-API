@@ -21,7 +21,8 @@ FRAMES_PER_SECOND = 25
 class DecodePool:
     """Isolate the serial API's large FP32 convolution buffers from RF allocations."""
 
-    def __init__(self):
+    def __init__(self, *, max_frames=1536):
+        self.max_frames = max_frames
         self.clear()
 
     def clear(self):
@@ -32,7 +33,7 @@ class DecodePool:
         # Replace the old pool instead of accumulating segments for every
         # new length. Leave 12.5% room for nearby lengths, rounded to 16 frames.
         self.clear()
-        limit = min(1536, ((frames * 9 + 127) // 128) * 16)
+        limit = min(self.max_frames, ((frames * 9 + 127) // 128) * 16)
         with torch.cuda.device(device):
             self.pool = torch.cuda.MemPool(use_on_oom=True)
         with torch.cuda.use_mem_pool(self.pool, device=device):
@@ -49,6 +50,9 @@ class DecodePool:
         frames = z.shape[-1]
         if (self.pool is None and frames < 96) or frames > 1536 or z.shape[0] != 1:
             return model.decode(z)
+        # Tiled decoding bounds the two widest stages. This only sizes the
+        # reusable segments. The input and requested sample count stay intact.
+        frames = min(frames, self.max_frames)
         try:
             if frames > self.capacity:
                 self._grow(frames, z.device)

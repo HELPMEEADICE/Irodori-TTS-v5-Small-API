@@ -43,6 +43,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\build_runtime.ps
 
 当前源码默认配置在 RTX 5080 Laptop 上预热后张量常驻约 2.65 GiB。连续合成不同长度的音频时，服务复用 CUDA 图和解码缓冲区。合成长句后，PyTorch 会保留部分空闲显存供后续请求使用。详见 [混合长度测试与回退设置](PERFORMANCE.md)。配套 Python 3.12.10、torch 和 torchaudio 2.10.0+cu128，包含 sm_120。没有强制启用独立 FlashAttention 或 torch.compile。使用上游 SDPA 路径和上下文 KV 缓存。
 
+源码默认开启长句分块解码。启动后可通过 `/healthz` 的 `info.tiled_decoder` 查看本机是否通过 FP32 逐位自检。在 16 GiB 显卡上将 PyTorch 限制到 6 GiB 并模拟 8 GiB 卡的缓存策略，连续合成 10 条 60 秒音频的预留峰值约 5.1 GiB。尚未在实体 8 GiB 显卡上验证。测试方法、启动开销与关闭方式见 [长句解码测试](PERFORMANCE.md)。
+
 ## 配置、模型与修复
 
 - 启动参数覆盖 `config.yaml`，再回退到内置默认值。例如 `run-small.bat -p 19880 --device cuda:0 --dtype bfloat16`。若 9880 已占用，脚本会退出，请使用其他端口。显式 `-a 0.0.0.0` 可开放监听。服务无认证，能读取本地音频，只能在可信环境使用。控制路由仅允许回环来源。
